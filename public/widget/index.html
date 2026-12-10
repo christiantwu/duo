@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f1e7">
+  <title>Duo widget</title>
+  <link rel="icon" href="../icon.svg" type="image/svg+xml">
+  <style>
+    body { margin: 0; background: #f6f1e7; color: #2a251f; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { max-width: 560px; margin: 0 auto; padding: 32px 20px 48px; }
+    h1 { margin: 0 0 6px; font: 500 32px/1.15 "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }
+    p { margin: 0 0 14px; }
+    .muted { color: #6f6557; }
+    .get { display: inline-block; margin: 8px 0 22px; padding: 14px 22px; border-radius: 999px; background: #b4532a; color: #fffaf3; font-weight: 700; text-decoration: none; }
+    ol { padding-left: 22px; margin: 0 0 18px; }
+    li { margin: 8px 0; }
+    h2 { margin: 26px 0 8px; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: #6f6557; }
+    a { color: #b4532a; }
+    ul { padding-left: 22px; margin: 0 0 18px; }
+    code { background: #fffdf8; border: 1px solid #e0d7c5; border-radius: 6px; padding: 1px 6px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Duo widget</h1>
+    <p class="muted">Two home-screen widgets for Android. <b>Task list</b> shows everything under Now and Soon: scroll it, tick tasks off, start a timer, add a task. <b>Current task</b> is the small one: the task you are timing with its running clock, or your next task.</p>
+    <a class="get" href="../downloads/todo-widget.apk" download>Download the widget app</a>
+    <p class="muted">Nothing to download? The app is built and signed on the machine that runs your
+      list, because it has to carry your own address and your own signing key. Run
+      <code>TODO_URL=&lt;your address&gt; android/build.sh</code> there, then deploy again.</p>
+
+    <h2>Install it</h2>
+    <ol>
+      <li>Open this page <b>on your Android phone</b>, with your list in reach, and tap the button above.</li>
+      <li>Open the downloaded file. Android will say it does not allow installs from this source: tap <b>Settings</b>, allow it for your browser, and go back.</li>
+      <li>Tap <b>Install</b>. Play Protect may ask to scan it because it does not come from the Play Store; that is expected for an app made just for you.</li>
+      <li>Press and hold an empty spot on your home screen, choose <b>Widgets</b>, find <b>Duo</b>, and drag <b>Task list</b> or <b>Current task</b> (or both) into place. Press and hold a placed widget to resize it.</li>
+    </ol>
+
+    <h2>Using it</h2>
+    <ul>
+      <li><b>Tick the circle</b> to mark a task done. <b>▶</b> starts its timer; the task being timed stays at the top with a Stop button. Tap a task's name to open it in Duo.</li>
+      <li><b>+</b> opens a small box to type a new task. Plain text goes to your Inbox. Add a category and an urgency to file it straight away, for example <code>Call the bank #work !now</code>.</li>
+      <li><b>Without a connection</b> (no signal, or your list out of reach) the widgets keep showing your list as it last was, and they still work: what you tick, start, stop or add is saved on the phone, the widget says how many changes are waiting, and they are sent by themselves once your list is back in reach.</li>
+      <li>A task ticked by mistake can be brought back in Duo: open the <b>Done</b> tab, tap the task and choose <b>Reopen</b>.</li>
+    </ul>
+
+    <h2>Good to know</h2>
+    <ul>
+      <li>It reads your list over the network, so the phone must be able to reach your server for the widget to refresh and to send your changes.</li>
+      <li>The clock counts on its own between refreshes.</li>
+      <li>Android lets a widget refresh in the background only about every 15 minutes. A change made on another device can take that long to appear; tap ⟳ on the widget to refresh at once.</li>
+      <li>To update it later, download and install again from this page. It installs over the old one.</li>
+    </ul>
+    <p><a href="../">Back to Duo</a></p>
+  </main>
+</body>
+</html>

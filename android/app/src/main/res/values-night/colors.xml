@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Ember: Paper after dark, used when the phone is in dark mode. -->
+    <color name="bg">#1B1713</color>
+    <color name="surface">#26201A</color>
+    <color name="text">#F1E8DA</color>
+    <color name="muted">#B3A694</color>
+    <color name="border">#40362B</color>
+    <color name="accent">#E58A5C</color>
+    <color name="accent_text">#24140B</color>
+</resources>

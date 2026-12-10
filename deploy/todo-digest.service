@@ -1,0 +1,10 @@
+[Unit]
+Description=Duo: morning summary notification
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/srv/todo
+EnvironmentFile=-%h/.config/todo/todo.env
+# deploy/install.sh replaces @NODE@ with the Node 24 it is given or finds on PATH.
+ExecStart=@NODE@ src/digest.js

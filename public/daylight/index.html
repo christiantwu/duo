@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f6fb">
+  <title>Duo</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../shared/base.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="banner"></div>
+  <header class="top">
+    <div class="top-row">
+      <h1>Duo</h1>
+      <div class="seg" id="filter" role="group" aria-label="Category"></div>
+      <button type="button" class="icon-btn" id="more" aria-label="More">⋯</button>
+    </div>
+    <nav class="tabs" id="tabs" aria-label="Views"></nav>
+  </header>
+  <main id="view" aria-live="polite"></main>
+  <form class="add" id="add" autocomplete="off">
+    <div class="add-groups" id="add-groups" hidden></div>
+    <div class="add-row">
+      <input id="add-input" class="add-input" placeholder="Add a task" aria-label="Add a task" maxlength="300" enterkeyhint="done">
+      <button type="submit" class="add-btn" aria-label="Add">+</button>
+    </div>
+  </form>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

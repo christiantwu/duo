@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f3f4f7">
+  <title>Duo · choose a design</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <style>
+    :root { --bg: #f3f4f7; --text: #161a22; --muted: #646d7e; --border: #dde1e9; --surface: #fff; --accent: #2f6fed; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { max-width: 1120px; margin: 0 auto; padding: 28px 16px 48px; }
+    h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.02em; }
+    .lede { margin: 0 0 22px; color: var(--muted); max-width: 640px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 16px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; display: flex; flex-direction: column; }
+    .card.is-current { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+    .shot { display: block; aspect-ratio: 412 / 520; background: #e6e9ef; overflow: hidden; border-bottom: 1px solid var(--border); }
+    .shot img { width: 100%; display: block; }
+    .body { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    h2 { margin: 0; font-size: 19px; display: flex; align-items: center; gap: 8px; }
+    .current { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #fff; background: var(--accent); border-radius: 999px; padding: 2px 8px; }
+    .body p { margin: 0; color: var(--muted); font-size: 14px; flex: 1; }
+    .actions { display: flex; gap: 8px; margin-top: 6px; }
+    .btn { flex: 1; min-height: 44px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font: inherit; font-weight: 650; font-size: 14px; cursor: pointer; display: inline-grid; place-items: center; text-decoration: none; text-align: center; padding: 0 8px; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .foot { margin-top: 26px; color: var(--muted); font-size: 14px; }
+    .foot code { background: #e6e9ef; border-radius: 6px; padding: 2px 6px; font-size: 13px; word-break: break-all; }
+    .msg { color: #b3261e; font-weight: 600; min-height: 1.4em; }
+    .samples-only [data-use] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Duo</h1>
+    <p class="lede">Five designs over the same list. Try each one with sample tasks, then choose the one to use. You can switch at any time from the ⋯ menu; your tasks stay the same.</p>
+    <div class="grid" id="grid"></div>
+    <p class="msg" id="msg" role="alert"></p>
+    <p class="foot">Agents connect to this list at <code id="mcp"></code></p>
+  </main>
+  <script type="module">
+    const DESIGNS = [
+      { id: 'duo', name: 'Standard', text: 'Daylight and Focus together, in the warm Focus look. A Focus tab leads with the single next task; a List tab shows the four urgency groups. On the laptop they sit side by side. Five color schemes to choose from in the ⋯ menu.' },
+      { id: 'daylight', name: 'Daylight', text: 'A calm single list. The four urgency groups are stacked top to bottom, with the add bar under your thumb.' },
+      { id: 'board', name: 'Board', text: 'Four columns, one per urgency, in a dark theme. Drag cards between columns; on the phone, swipe across or drop onto the strip at the bottom.' },
+      { id: 'focus', name: 'Focus', text: 'One task at a time. It leads with the single next thing to do, with Done and Not now; the full list is one tap away.' },
+      { id: 'ledger', name: 'Ledger', text: 'Everything on one dense page. Keyboard shortcuts on the laptop, and one command line that both adds and searches.' },
+    ];
+    const grid = document.querySelector('#grid');
+    const msg = document.querySelector('#msg');
+    document.querySelector('#mcp').textContent = `${location.origin}/mcp`;
+    let current = null;
+    const draw = () => {
+      grid.innerHTML = DESIGNS.map((d) => `
+        <article class="card ${current === d.id ? 'is-current' : ''}">
+          <a class="shot" href="/demo/${d.id}/" aria-label="Try ${d.name} with sample tasks"><img src="/previews/${d.id}.png" alt="" loading="lazy"></a>
+          <div class="body">
+            <h2>${d.name}${current === d.id ? '<span class="current">In use</span>' : ''}</h2>
+            <p>${d.text}</p>
+            <div class="actions">
+              <a class="btn" href="/demo/${d.id}/">Try samples</a>
+              <button type="button" class="btn btn-primary" data-use="${d.id}">${current === d.id ? 'Open my list' : 'Use this'}</button>
+            </div>
+          </div>
+        </article>`).join('');
+    };
+    draw();
+    // "Use this one" always applies to the real list, also when this page was opened from the sample list.
+    fetch('/api/state').then(async (res) => {
+      if (res.redirected) {
+        // A preview copy has only the sample list, so there is nothing to choose a design for.
+        document.body.classList.add('samples-only');
+        document.querySelector('.foot').textContent = 'This is a preview with sample tasks only.';
+        return;
+      }
+      current = (await res.json()).design;
+      draw();
+    }).catch(() => {});
+    grid.addEventListener('click', async (event) => {
+      const button = event.target.closest('[data-use]');
+      if (!button) return;
+      const design = button.dataset.use;
+      try {
+        const res = await fetch('/api/settings', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ design }) });
+        if (!res.ok) throw new Error((await res.json()).error);
+        location.href = `/${design}/`;
+      } catch (error) {
+        msg.textContent = `Could not save the choice: ${error.message}`;
+      }
+    });
+  </script>
+</body>
+</html>

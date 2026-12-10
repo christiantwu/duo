@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f1e7">
+  <title>Duo</title>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../shared/base.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="banner"></div>
+  <header class="head">
+    <div class="head-date" id="date"></div>
+    <div class="seg" id="filter" role="group" aria-label="Category"></div>
+    <button type="button" class="icon-btn" id="more" aria-label="More">⋯</button>
+  </header>
+  <main id="view"></main>
+  <nav class="nav" id="nav" aria-label="Views"></nav>
+  <button type="button" class="nav-add" id="compose" aria-label="Add a task">+</button>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

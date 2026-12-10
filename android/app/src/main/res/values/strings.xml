@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Duo widget</string>
+    <string name="widget_name">Duo</string>
+    <string name="widget_description">The task you are working on, with its clock.</string>
+    <string name="widget_small_name">Current task</string>
+    <string name="widget_list_name">Task list</string>
+    <string name="widget_list_description">Everything under Now and Soon. Tick tasks off, start a timer, add a task.</string>
+    <string name="refresh">Refresh</string>
+    <string name="add">Add a task</string>
+    <string name="done">Mark done</string>
+    <string name="start">Start the timer</string>
+</resources>

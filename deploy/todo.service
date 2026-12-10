@@ -1,0 +1,22 @@
+[Unit]
+Description=Duo: web app and MCP endpoint, runs the installed copy in ~/srv/todo
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/srv/todo
+Environment=PORT=8790
+Environment=HOST=127.0.0.1
+# Everything about this machine — the time zone, the app's public address, which categories the
+# agent-only endpoint may see — lives outside the repository, so the repository stays shareable.
+# Copy deploy/todo.env.example to ~/.config/todo/todo.env and edit it. The dash means the service
+# still starts without that file, on the defaults above.
+EnvironmentFile=-%h/.config/todo/todo.env
+# deploy/install.sh replaces @NODE@ with the Node 24 it is given or finds on PATH.
+ExecStart=@NODE@ src/server.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+node_modules/
+*.db
+*.db-*
+data/
+.env
+*.env
+shots/
+gallery/
+
+# Built by android/build.sh and signed with a key that is not in the repository.
+public/downloads/
+*.apk

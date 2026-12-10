@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f1e7">
+  <title>Duo in the Linux status bar</title>
+  <link rel="icon" href="../icon.svg" type="image/svg+xml">
+  <style>
+    body { margin: 0; background: #f6f1e7; color: #2a251f; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { max-width: 620px; margin: 0 auto; padding: 32px 20px 48px; }
+    h1 { margin: 0 0 6px; font: 500 32px/1.15 "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }
+    p { margin: 0 0 14px; }
+    .muted { color: #6f6557; }
+    ol, ul { padding-left: 22px; margin: 0 0 18px; }
+    li { margin: 8px 0; }
+    h2 { margin: 28px 0 8px; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: #6f6557; }
+    a { color: #b4532a; }
+    code { background: #fffdf8; border: 1px solid #e0d7c5; border-radius: 6px; padding: 1px 6px; font-size: 14px; }
+    pre { margin: 8px 0 6px; padding: 14px 16px; background: #26201a; color: #f1e8da; border-radius: 12px; font: 13.5px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+    .copy { margin: 0 0 16px; padding: 8px 16px; border: 1px solid #e0d7c5; border-radius: 999px; background: #fffdf8; color: #2a251f; font: inherit; font-weight: 600; cursor: pointer; }
+    .mock { margin: 18px 0 6px; border-radius: 14px; overflow: hidden; border: 1px solid #e0d7c5; max-width: 380px; }
+    .bar { display: flex; justify-content: flex-end; align-items: center; gap: 7px; padding: 6px 14px; background: #1b1713; color: #f1e8da; font-size: 13px; font-weight: 600; }
+    .bar svg { width: 18px; height: 18px; }
+    .menu { background: #fffdf8; padding: 6px 0; font-size: 14px; }
+    .menu div { padding: 5px 16px; }
+    .menu .info { color: #8a8378; }
+    .menu .head { color: #8a8378; font-size: 11px; font-weight: 700; letter-spacing: .08em; padding-top: 8px; }
+    .menu .more::after { content: "▸"; float: right; color: #8a8378; }
+    .menu hr { border: 0; border-top: 1px solid #e0d7c5; margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Duo in the status bar</h1>
+    <p class="muted">A small icon for the top bar of a Linux desktop. It shows how long you have been timing a task, and its menu can stop the timer, mark a task done, start a timer on another task, and add a task. It follows your list live.</p>
+
+    <div class="mock" aria-hidden="true">
+      <div class="bar">
+        <svg viewBox="86 86 340 340"><path d="M388.7,218.0A138,138 0 1 1 284.7,121.0" fill="none" stroke="#e58a5c" stroke-width="42" stroke-linecap="round"/><path d="M194,262L242,310L368,152" fill="none" stroke="#f1e8da" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        12m
+      </div>
+      <div class="menu">
+        <div>Working on: Approve Friday payroll</div>
+        <div class="info">Timing since 2:02 PM</div>
+        <div>Stop timer</div>
+        <div>Stop and mark done</div>
+        <hr>
+        <div class="head">NOW</div>
+        <div class="more">● Approve Friday payroll &nbsp; Work · overdue</div>
+        <div class="more">Call the bank about the wire transfer &nbsp; Work</div>
+        <div class="head">SOON</div>
+        <div class="more">Renew car registration &nbsp; Personal</div>
+        <hr>
+        <div>Add a task…</div>
+        <div>Open Duo</div>
+        <hr>
+        <div class="info">Up to date at 2:14 PM</div>
+        <div>Refresh</div>
+        <div>Quit</div>
+      </div>
+    </div>
+    <p class="muted">Each task opens onto Start timer, Mark done and Open in Duo.</p>
+
+    <h2>Install it</h2>
+    <ol>
+      <li>On the Linux computer, with your list in reach, open a terminal and paste this:
+        <pre id="command">curl -fsSO http://127.0.0.1:8790/linux/todo-tray.py &amp;&amp; python3 todo-tray.py --install</pre>
+        <button class="copy" type="button" id="copy">Copy</button>
+      </li>
+      <li>If it prints <b>Still needed</b>, paste the command it shows under that, then run the line above again. On GNOME this is usually the one extension that lets GNOME show tray icons at all; the installer says exactly what to do.</li>
+      <li>Look for the round tick icon in the bar. It starts by itself every time you log in.</li>
+    </ol>
+
+    <h2>Good to know</h2>
+    <ul>
+      <li><b>It needs a connection.</b> With your list out of reach the icon turns grey, the menu says it cannot reach your list, and nothing is changed. It catches up by itself when the connection returns.</li>
+      <li><b>Add a task</b> understands the same shortcuts as the app: <code>Call the bank #work !now</code> files it straight away; plain text goes to your Inbox.</li>
+      <li><b>The number beside the icon</b> is how long the timer has run, in minutes. Some desktops (KDE) do not show text beside tray icons; there it is in the tooltip.</li>
+      <li><b>Light status bar?</b> The icon is drawn for a dark bar, like GNOME's. For a light one, put <code>{"panel": "light"}</code> in <code>~/.config/todo-tray/config.json</code> and start it again.</li>
+      <li><b>To update</b>, run the install line again. <b>To remove it</b>: <code>python3 ~/.local/share/todo-tray/todo-tray.py --uninstall</code></li>
+      <li><b>If the icon does not appear</b>, run <code>python3 ~/.local/share/todo-tray/todo-tray.py --check</code> to see what the desktop is missing, and <code>--status</code> to see whether it can reach your list.</li>
+    </ul>
+    <p class="muted">It is one Python file with no extra libraries: <a href="todo-tray.py">read it here</a>.</p>
+    <p><a href="../">Back to Duo</a></p>
+  </main>
+  <script>
+    // The line to paste points at this page's own address, whatever that is on your network.
+    document.getElementById('command').textContent =
+      `curl -fsSO ${location.origin}/linux/todo-tray.py && python3 todo-tray.py --install`;
+    document.getElementById('copy').addEventListener('click', async (event) => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById('command').textContent);
+        event.target.textContent = 'Copied';
+      } catch {
+        event.target.textContent = 'Select the line and copy it';
+      }
+    });
+  </script>
+</body>
+</html>

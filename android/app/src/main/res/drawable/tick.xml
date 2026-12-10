@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An empty round box to tick. Inset so the touch area is larger than the circle drawn. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android" android:inset="11dp">
+    <shape android:shape="oval">
+        <solid android:color="@color/surface" />
+        <stroke android:width="2dp" android:color="@color/muted" />
+    </shape>
+</inset>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Paper: the app's own warm look. -->
+    <color name="bg">#F6F1E7</color>
+    <color name="surface">#FFFDF8</color>
+    <color name="text">#2A251F</color>
+    <color name="muted">#6F6557</color>
+    <color name="border">#E0D7C5</color>
+    <color name="accent">#B4532A</color>
+    <color name="accent_text">#FFFAF3</color>
+    <color name="icon_bg">#F6F1E7</color>
+</resources>

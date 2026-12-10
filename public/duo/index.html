@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- interactive-widget: the on-screen keyboard shrinks the page, so the add bar sits above it. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f6f1e7">
+  <title>Duo</title>
+  <script>
+    // Set the saved color scheme before anything is drawn, so the page never flashes the wrong one.
+    try { document.documentElement.dataset.theme = localStorage.getItem('todo.theme') || 'paper'; } catch (e) { document.documentElement.dataset.theme = 'paper'; }
+  </script>
+  <link rel="manifest" href="../manifest.webmanifest">
+  <link rel="icon" href="../icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../shared/base.css">
+  <link rel="stylesheet" href="../daylight/style.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="banner"></div>
+  <header class="top">
+    <div class="top-row">
+      <h1 id="date">Duo</h1>
+      <div class="seg" id="filter" role="group" aria-label="Category"></div>
+      <button type="button" class="icon-btn" id="more" aria-label="More">⋯</button>
+    </div>
+    <div class="tabs-row"><nav class="tabs" id="tabs" aria-label="Views"></nav></div>
+  </header>
+  <div class="shell">
+    <aside id="pane" aria-label="Next task"></aside>
+    <main id="view" aria-live="polite"></main>
+  </div>
+  <form class="add" id="add" autocomplete="off">
+    <div class="notice" id="notice" aria-live="polite"></div>
+    <div class="add-tray" id="add-tray">
+      <div class="add-tray-inner">
+        <div class="add-line"><span class="add-label">List</span><div class="add-chips" id="add-cats" role="group" aria-label="Category for the new task"></div></div>
+        <div class="add-line"><span class="add-label">When</span><div class="add-chips" id="add-groups" role="group" aria-label="Group for the new task"></div></div>
+        <p class="add-where" id="add-where" aria-live="polite"></p>
+      </div>
+    </div>
+    <div class="add-row">
+      <input id="add-input" class="add-input" placeholder="Add a task" aria-label="Add a task" maxlength="300" enterkeyhint="done">
+      <button type="submit" class="add-btn" aria-label="Add">+</button>
+    </div>
+  </form>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

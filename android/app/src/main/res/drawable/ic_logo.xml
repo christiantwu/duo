@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Loop logo, drawn inside the centre of the icon so launchers can crop it to any shape. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:scaleX="0.58"
+        android:scaleY="0.58">
+        <path
+            android:pathData="M388.7,218.0A138,138 0 1 1 284.7,121.0"
+            android:strokeColor="#2A251F"
+            android:strokeWidth="30"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M194,262L242,310L368,152"
+            android:strokeColor="#B4532A"
+            android:strokeWidth="34"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+    </group>
+</vector>
