@@ -66,6 +66,7 @@ h1::after { content: "_"; color: var(--accent); animation: blink 1.2s steps(1) i
 .c-side { color: var(--muted); font-size: 12.5px; }
 .c-side span { margin-left: 1.2ch; white-space: nowrap; }
 .c-agent { color: var(--accent); font-weight: 700; }
+.c-ask { color: var(--text); font-weight: 700; }
 .c-wait { color: var(--text); }
 .c-cat { padding-top: 3px; font-size: 13px; font-weight: 700; text-transform: lowercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .c-due { padding-top: 3px; font-size: 13px; color: var(--muted); white-space: nowrap; text-align: right; overflow: hidden; text-overflow: ellipsis; text-transform: lowercase; }

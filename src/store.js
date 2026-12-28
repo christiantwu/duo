@@ -47,6 +47,13 @@ function isDate(value) {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
 
+/** Accepts 7, "7", "A-7" or "a7". */
+export function parseAskId(value) {
+  const match = /^\s*(?:a-?)?(\d+)\s*$/i.exec(String(value ?? ''));
+  if (!match) throw new TodoError(`"${value}" is not a question ID. Use the form A-7.`);
+  return Number(match[1]);
+}
+
 /** Accepts 12, "12", "T-12" or "t12". */
 export function parseTaskId(value) {
   const match = /^\s*(?:t-?)?(\d+)\s*$/i.exec(String(value ?? ''));
@@ -68,6 +75,10 @@ export class Store {
     this.activityListeners = new Set();
     this.timerListeners = new Set();
     this.releaseListeners = new Set();
+    this.askListeners = new Set();
+    // How long the owner can take an answer back. Only after that do agents get to see it.
+    const grace = Number(options.askGraceSeconds ?? process.env.TODO_ASK_GRACE_SECONDS ?? 10);
+    this.askGraceMs = (Number.isFinite(grace) && grace >= 0 ? Math.min(grace, 3600) : 10) * 1000;
     this.depth = 0;
     this.madeAt = null; // set while applying a change that was made earlier, on a device that was offline
     this.db = new DatabaseSync(path);
@@ -115,6 +126,17 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS activity_task ON activity(task_id);
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      -- The PIN for locked questions (see proof.js): at most one row. Kept apart from settings
+      -- so that nothing which reads or clears settings ever touches it.
+      CREATE TABLE IF NOT EXISTS owner_lock (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        salt TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        params TEXT NOT NULL,
+        set_at TEXT NOT NULL,
+        fails INTEGER NOT NULL DEFAULT 0,
+        paused_until TEXT
+      );
       CREATE TABLE IF NOT EXISTS time_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -151,7 +173,44 @@ export class Store {
       -- Tasks created on a device before it could reach the server: its stand-in name for each,
       -- and the task it became, so later changes that use the stand-in still find it.
       CREATE TABLE IF NOT EXISTS client_refs (temp TEXT PRIMARY KEY, task_id INTEGER NOT NULL);
+      -- A question an agent has put to the owner on a task, and the owner's answer to it.
+      CREATE TABLE IF NOT EXISTS asks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL REFERENCES tasks(id),
+        kind TEXT NOT NULL CHECK (kind IN ('approve','choice')),
+        question TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        options TEXT NOT NULL,
+        recommended TEXT,
+        allow_text INTEGER NOT NULL DEFAULT 1,
+        can_stand INTEGER NOT NULL DEFAULT 0,
+        protected INTEGER NOT NULL DEFAULT 0,
+        context TEXT,
+        asked_by TEXT NOT NULL,
+        asked_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','withdrawn')),
+        answer_option TEXT,
+        answer_text TEXT NOT NULL DEFAULT '',
+        standing INTEGER NOT NULL DEFAULT 0,
+        verified INTEGER NOT NULL DEFAULT 0,
+        answered_at TEXT,
+        -- Until this moment the owner can take the answer back; from it on, agents can read it.
+        release_at TEXT,
+        -- Set when an agent confirms it has the answer, so it is not handed out again.
+        delivered_at TEXT,
+        delivered_to TEXT,
+        withdrawn_at TEXT,
+        withdrawn_by TEXT,
+        withdraw_reason TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS asks_task ON asks(task_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS asks_one_open ON asks(task_id) WHERE status = 'open';
     `);
+    // A caller's own stable name for a task, so a script can find the task it made last time.
+    if (!this.db.prepare('PRAGMA table_info(tasks)').all().some((column) => column.name === 'key')) {
+      this.db.exec('ALTER TABLE tasks ADD COLUMN key TEXT');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS tasks_key ON tasks(key) WHERE key IS NOT NULL');
     // Changes made to other tasks as a consequence of this one, so one Undo takes them all back.
     if (!this.db.prepare('PRAGMA table_info(activity)').all().some((column) => column.name === 'cascade')) {
       this.db.exec('ALTER TABLE activity ADD COLUMN cascade TEXT');
@@ -243,6 +302,25 @@ export class Store {
     }
   }
 
+  /**
+   * Told when a question is put to the owner, answered, taken back or withdrawn:
+   * { type: 'asked' | 'answered' | 'retracted' | 'withdrawn', actor, ask, task }.
+   */
+  onAsk(listener) {
+    this.askListeners.add(listener);
+    return () => this.askListeners.delete(listener);
+  }
+
+  emitAsk(event) {
+    for (const listener of this.askListeners) {
+      try {
+        listener(event);
+      } catch {
+        /* a broken listener must not fail a write */
+      }
+    }
+  }
+
   today() {
     return todayIn(this.timeZone, this.now());
   }
@@ -319,6 +397,36 @@ export class Store {
     } finally {
       this.depth -= 1;
     }
+  }
+
+  // ---- the lock on protected questions ----
+  //
+  // Only the stored row is kept here. What counts as a right PIN, how many wrong tries are
+  // allowed and how long the pause lasts are decided in proof.js, the one place that reads this.
+  // Nothing in this file hands the row to a task, a question, a setting or an agent tool.
+
+  /** @returns {{salt: string, hash: string, params: string, set_at: string, fails: number, paused_until: string|null}|null} */
+  lockRow() {
+    return this.db.prepare('SELECT salt, hash, params, set_at, fails, paused_until FROM owner_lock WHERE id = 1').get() ?? null;
+  }
+
+  /** Store a new PIN's salt and hash. Wrong tries and any pause start again from nothing. */
+  saveLock({ salt, hash, params }, { quiet = false } = {}) {
+    this.db
+      .prepare('INSERT INTO owner_lock (id, salt, hash, params, set_at, fails, paused_until) VALUES (1, ?, ?, ?, ?, 0, NULL) ON CONFLICT(id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, params = excluded.params, set_at = excluded.set_at, fails = 0, paused_until = NULL')
+      .run(salt, hash, JSON.stringify(params), this.now().toISOString());
+    if (!quiet) this.emit();
+  }
+
+  /** Record how the count of wrong tries stands, and until when answering is paused, if it is. */
+  noteLockTries(fails, pausedUntil = null) {
+    this.db.prepare('UPDATE owner_lock SET fails = ?, paused_until = ? WHERE id = 1').run(fails, pausedUntil);
+    this.emit();
+  }
+
+  /** Forget the PIN. Reached only from the reset command run on this machine, never from the app. */
+  clearLock() {
+    return this.db.prepare('DELETE FROM owner_lock').run().changes > 0;
   }
 
   // ---- settings ----
@@ -414,6 +522,8 @@ export class Store {
     return {
       id: row.id,
       ref: `T-${row.id}`,
+      // The name its maker gave it, if any; see addTask.
+      key: row.key ?? null,
       title: row.title,
       notes: row.notes,
       category_id: row.category_id,
@@ -600,7 +710,7 @@ export class Store {
 
   /**
    * @param {{status?: string, category?: string|number, urgency?: string, owner?: string,
-   *   query?: string, due_before?: string, limit?: number}} [filter]
+   *   query?: string, due_before?: string, key?: string, key_prefix?: string, limit?: number}} [filter]
    *   status: one of STATUSES, "active" (default: inbox, open and waiting) or "all".
    *   urgency matches the effective level, so overdue tasks are found under "now".
    */
@@ -632,10 +742,24 @@ export class Store {
       const like = `%${String(filter.query).replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
       params.push(like, like, like);
     }
+    if (filter.key !== undefined && filter.key !== null && filter.key !== '') {
+      where.push('t.key = ?');
+      params.push(String(filter.key).trim());
+    }
+    if (filter.key_prefix !== undefined && filter.key_prefix !== null && filter.key_prefix !== '') {
+      where.push('t.key IS NOT NULL AND substr(t.key, 1, length(?)) = ?');
+      params.push(String(filter.key_prefix), String(filter.key_prefix));
+    }
     if (filter.due_before) {
       if (!isDate(filter.due_before)) throw new TodoError('due_before must be a date like 2026-12-31.');
       where.push('t.due_date IS NOT NULL AND t.due_date <= ?');
       params.push(filter.due_before);
+    }
+    if (filter.completed_since) {
+      if (!isDate(filter.completed_since)) throw new TodoError('completed_since must be a date like 2026-12-31.');
+      // Days are the list's own, in its time zone: narrowed roughly here, exactly below.
+      where.push('t.completed_at IS NOT NULL AND t.completed_at >= ?');
+      params.push(`${addDays(filter.completed_since, -1)}T00:00:00.000Z`);
     }
     if (filter.urgency && !URGENCIES.includes(filter.urgency)) {
       throw new TodoError(`Urgency must be one of: ${URGENCIES.join(', ')}.`);
@@ -651,6 +775,12 @@ export class Store {
     let tasks = rows.map((row) => this.present(row, today, totals, links));
     if (filter.urgency) tasks = tasks.filter((task) => task.effective_urgency === filter.urgency);
     tasks.sort(compareTasks);
+    if (filter.completed_since) {
+      // What was finished lately, newest first, so that a short list keeps the latest.
+      tasks = tasks
+        .filter((task) => todayIn(this.timeZone, new Date(task.completed_at)) >= filter.completed_since)
+        .sort((a, b) => b.completed_at.localeCompare(a.completed_at) || b.id - a.id);
+    }
     return filter.limit ? tasks.slice(0, filter.limit) : tasks;
   }
 
@@ -712,9 +842,29 @@ export class Store {
     return task.status;
   }
 
-  /** `move`: where to put it in the list, as in updateTask; without it, the bottom of its group. */
-  addTask(input, actor = 'you', { move = null } = {}) {
+  /** A caller's own name for a task: any short text without line breaks. */
+  cleanKey(value) {
+    const key = String(value ?? '').trim();
+    if (!key) throw new TodoError('A key cannot be empty.');
+    if (key.length > 200 || /[\u0000-\u001f]/.test(key)) throw new TodoError('Keep a key to one line of at most 200 characters.');
+    return key;
+  }
+
+  /** The task carrying this key, finished or not, or null. */
+  taskByKey(key) {
+    const row = this.db.prepare('SELECT id FROM tasks WHERE key = ?').get(this.cleanKey(key));
+    return row ? this.getTask(row.id) : null;
+  }
+
+  /**
+   * `move`: where to put it in the list, as in updateTask; without it, the bottom of its group.
+   * `key`: the caller's own stable name for the task, unique across the whole list, finished
+   * tasks included. It is set once, here, and is how a script finds its task again.
+   */
+  addTask(input, actor = 'you', { move = null, key = null } = {}) {
     if (input.title === undefined) throw new TodoError('A task needs a title.');
+    const named = key === null || key === undefined || key === '' ? null : this.cleanKey(key);
+    if (named && this.db.prepare('SELECT 1 FROM tasks WHERE key = ?').get(named)) throw new TodoError(`There is already a task with the key "${named}".`);
     const fields = this.clean(input);
     const beside = move ? this.cleanMove(move) : null;
     const at = this.stamp();
@@ -735,13 +885,13 @@ export class Store {
       const result = this.db
         .prepare(
           `INSERT INTO tasks (title, notes, category_id, urgency, status, waiting_on, owner, due_date, not_before,
-             created_at, updated_at, completed_at, position)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             created_at, updated_at, completed_at, position, key)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           task.title, task.notes, task.category_id, task.urgency, task.status, task.waiting_on, task.owner,
           task.due_date, task.not_before, at, at, task.status === 'done' ? at : null,
-          (beside && this.placeBeside(0, beside)) ?? this.bottom(),
+          (beside && this.placeBeside(0, beside)) ?? this.bottom(), named,
         );
       const newId = Number(result.lastInsertRowid);
       this.db.prepare("INSERT INTO activity (task_id, at, actor, kind) VALUES (?, ?, ?, 'create')").run(newId, at, actor);
@@ -1043,6 +1193,8 @@ export class Store {
     };
     this.transaction(() => {
       this.db.prepare('DELETE FROM time_entries WHERE task_id = ?').run(id);
+      // Questions asked on it go with it, answered or not: the task they were about is finished.
+      this.db.prepare('DELETE FROM asks WHERE task_id = ?').run(id);
       this.db.prepare('DELETE FROM activity WHERE task_id = ?').run(id);
       this.db.prepare('DELETE FROM task_links WHERE blocker_id = ? OR blocked_id = ?').run(id, id);
       // A device's stand-in name for it, kept so late changes could still find it: no longer needed.
@@ -1351,6 +1503,353 @@ export class Store {
     };
   }
 
+  // ---- questions for the owner ("asks") ----
+  //
+  // An agent puts a question on a task and stops; the owner answers it in the app; the answer
+  // is then handed to agents through a feed. Three rules hold everything together:
+  //
+  //   - Only the owner answers. answerAsk is reached from the owner's side of the server and
+  //     from nowhere else; no agent tool calls it.
+  //   - For a short grace time after answering, the owner can take the answer back. Until that
+  //     time is up, agents see the question as still open, so nothing is acted on too early.
+  //   - An answer stays in the feed until an agent acknowledges it. All of this is plain rows
+  //     in the database, worked out again on every read, so a restart loses nothing.
+
+  rawAsk(id) {
+    return this.db.prepare('SELECT * FROM asks WHERE id = ?').get(id);
+  }
+
+  /** Shape a question for the API. `answer` is null until the owner has answered. */
+  presentAsk(row, now = this.now()) {
+    const options = JSON.parse(row.options);
+    const answered = row.status === 'answered';
+    const released = answered && row.release_at <= now.toISOString();
+    return {
+      id: row.id,
+      ref: `A-${row.id}`,
+      task_id: row.task_id,
+      task_ref: `T-${row.task_id}`,
+      kind: row.kind,
+      question: row.question,
+      detail: row.detail,
+      options,
+      recommended: row.recommended,
+      allow_text: !!row.allow_text,
+      can_stand: !!row.can_stand,
+      protected: !!row.protected,
+      context: row.context === null ? null : JSON.parse(row.context),
+      asked_by: row.asked_by,
+      asked_at: row.asked_at,
+      status: row.status,
+      // Still waiting as far as agents can tell: open, or answered within the grace time.
+      pending: row.status === 'open' || (answered && !released),
+      answer: answered
+        ? {
+            option: row.answer_option,
+            option_label: options.find((option) => option.id === row.answer_option)?.label ?? null,
+            text: row.answer_text,
+            standing: !!row.standing,
+            verified: !!row.verified,
+            answered_at: row.answered_at,
+            released,
+            // How much longer the owner can take it back, in milliseconds.
+            retract_ms: released ? 0 : Math.max(0, Date.parse(row.release_at) - now.getTime()),
+            delivered_at: row.delivered_at,
+            delivered_to: row.delivered_to,
+          }
+        : null,
+      withdrawn: row.status === 'withdrawn' ? { at: row.withdrawn_at, by: row.withdrawn_by, reason: row.withdraw_reason } : null,
+    };
+  }
+
+  getAsk(idLike) {
+    const id = parseAskId(idLike);
+    const row = this.rawAsk(id);
+    if (!row) throw new TodoError(`There is no question A-${id}.`, 'not_found');
+    return this.presentAsk(row);
+  }
+
+  /** A line in the task's history. Not announced like a comment: questions have their own notice. */
+  note(taskId, actor, text, at = this.stamp()) {
+    this.db.prepare("INSERT INTO activity (task_id, at, actor, kind, text) VALUES (?, ?, ?, 'comment', ?)").run(taskId, at, actor, String(text).slice(0, 4000));
+  }
+
+  /** The question a task is still waiting on, as a raw row: open, or answered within the grace time. */
+  pendingAskRow(taskId) {
+    return this.db
+      .prepare("SELECT * FROM asks WHERE task_id = ? AND (status = 'open' OR (status = 'answered' AND release_at > ?)) ORDER BY id DESC")
+      .get(taskId, this.now().toISOString());
+  }
+
+  /** Validate and normalise a new question. */
+  cleanAsk(input) {
+    const line = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+    const kind = String(input.kind ?? '').toLowerCase();
+    if (!['approve', 'choice'].includes(kind)) throw new TodoError('Kind must be "approve" (the first option is the main button) or "choice".');
+    const question = line(input.question);
+    if (!question) throw new TodoError('A question needs its one line of text.');
+    if (question.length > 300) throw new TodoError('Keep the question to one line of at most 300 characters; put the rest in the detail.');
+    const detail = String(input.detail ?? '').trim();
+    if (detail.length > 2000) throw new TodoError(`Keep the detail to 2,000 characters; this one has ${detail.length}.`);
+    if (!Array.isArray(input.options) || input.options.length < 1 || input.options.length > 6) throw new TodoError('Give between 1 and 6 options, each { id, label }.');
+    const options = input.options.map((option) => {
+      const id = String(option?.id ?? '').trim();
+      const label = line(option?.label);
+      const description = line(option?.description);
+      if (!/^[\w.-]{1,40}$/.test(id)) throw new TodoError('Each option needs an id of 1 to 40 letters, digits, dots, dashes or underscores.');
+      if (!label || label.length > 80) throw new TodoError('Each option needs a label of at most 80 characters.');
+      if (description.length > 300) throw new TodoError('Keep an option description to 300 characters.');
+      return description ? { id, label, description } : { id, label };
+    });
+    if (new Set(options.map((option) => option.id)).size !== options.length) throw new TodoError('Each option needs its own id.');
+    let recommended = null;
+    if (input.recommended !== undefined && input.recommended !== null && input.recommended !== '') {
+      recommended = String(input.recommended).trim();
+      if (!options.some((option) => option.id === recommended)) throw new TodoError(`"${recommended}" is not the id of one of the options, so it cannot be the recommended one.`);
+    }
+    let context = null;
+    if (input.context !== undefined && input.context !== null) {
+      context = JSON.stringify(input.context);
+      if (context === undefined) throw new TodoError('The context must be plain JSON.');
+      if (Buffer.byteLength(context) > 2048) throw new TodoError('Keep the context to 2 KB of JSON.');
+    }
+    return {
+      kind, question, detail, options, recommended, context,
+      allow_text: input.allow_text === undefined || input.allow_text === null ? true : !!input.allow_text,
+      can_stand: !!input.can_stand,
+      protected: !!input.protected,
+    };
+  }
+
+  /**
+   * Put a question to the owner on a task. One at a time per task: refused while the task has
+   * a question that is still open.
+   * @param {{kind: 'approve'|'choice', question: string, detail?: string,
+   *   options: {id: string, label: string, description?: string}[], recommended?: string,
+   *   allow_text?: boolean, can_stand?: boolean, protected?: boolean, context?: any}} input
+   */
+  askOwner(taskIdLike, input = {}, actor = 'agent') {
+    const task = this.getTask(taskIdLike);
+    if (!ACTIVE_STATUSES.includes(task.status)) throw new TodoError(`${task.ref} is ${task.status}. Reopen it before asking about it.`);
+    const fields = this.cleanAsk(input);
+    const at = this.stamp();
+    const id = this.transaction(() => {
+      const open = this.pendingAskRow(task.id);
+      if (open) throw new TodoError(`${task.ref} already has an open question (A-${open.id}: “${open.question}”). Wait for its answer, or withdraw it first.`, 'conflict');
+      const result = this.db
+        .prepare(
+          `INSERT INTO asks (task_id, kind, question, detail, options, recommended, allow_text, can_stand, protected, context, asked_by, asked_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          task.id, fields.kind, fields.question, fields.detail, JSON.stringify(fields.options), fields.recommended,
+          fields.allow_text ? 1 : 0, fields.can_stand ? 1 : 0, fields.protected ? 1 : 0, fields.context, actor, at,
+        );
+      const newId = Number(result.lastInsertRowid);
+      this.note(task.id, actor, `Asked you (A-${newId}): ${fields.question}`, at);
+      return newId;
+    });
+    this.emit();
+    const ask = this.getAsk(id);
+    this.emitAsk({ type: 'asked', actor, ask, task });
+    return ask;
+  }
+
+  /** The asker takes its question back. The reason is written on the task for the owner. Safe to repeat. */
+  withdrawAsk(idLike, reason, actor = 'agent') {
+    const id = parseAskId(idLike);
+    const why = String(reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (!why) throw new TodoError('Say why the question is withdrawn; the reason is shown to the owner.');
+    const already = this.transaction(() => {
+      const row = this.rawAsk(id);
+      if (!row) throw new TodoError(`There is no question A-${id}.`, 'not_found');
+      if (row.status === 'withdrawn') return true;
+      // An answer the owner has given is never thrown away by an agent.
+      if (row.status === 'answered') throw new TodoError(`A-${id} has already been answered, so it cannot be withdrawn. Read the answer in the answers feed.`, 'conflict');
+      const at = this.stamp();
+      this.db.prepare("UPDATE asks SET status = 'withdrawn', withdrawn_at = ?, withdrawn_by = ?, withdraw_reason = ? WHERE id = ?").run(at, actor, why, id);
+      this.note(row.task_id, actor, `Withdrew the question A-${id} (“${row.question}”): ${why}`, at);
+      return false;
+    });
+    const ask = this.getAsk(id);
+    if (!already) {
+      this.emit();
+      this.emitAsk({ type: 'withdrawn', actor, ask, task: this.getTask(ask.task_id) });
+    }
+    return { ask, already };
+  }
+
+  /**
+   * The owner's answer: one of the options, their own words, or both. Logged under the owner.
+   * `verified` says the owner's proof was checked for this answer; a protected question is
+   * refused without it. Whoever calls this decides `verified`; it is never read from a request.
+   */
+  answerAsk(idLike, { option = null, text = '', standing = false } = {}, { verified = false } = {}) {
+    const id = parseAskId(idLike);
+    this.transaction(() => {
+      const row = this.rawAsk(id);
+      if (!row) throw new TodoError(`There is no question A-${id}.`, 'not_found');
+      if (row.status === 'withdrawn') throw new TodoError(`That question was withdrawn by ${row.withdrawn_by}: ${row.withdraw_reason}`, 'conflict');
+      if (row.status === 'answered') throw new TodoError('That question has already been answered.', 'conflict');
+      const task = this.rawTask(row.task_id);
+      if (!ACTIVE_STATUSES.includes(task.status)) throw new TodoError(`T-${task.id} is ${task.status}, so this question no longer needs an answer. Reopen the task to answer it.`, 'conflict');
+      if (row.protected && !verified) throw new TodoError('This question is locked. Answering it needs your PIN.', 'locked');
+      const options = JSON.parse(row.options);
+      const picked = option === null || option === undefined || option === '' ? null : options.find((item) => item.id === String(option));
+      if (!picked && option !== null && option !== undefined && option !== '') throw new TodoError('That is not one of the choices for this question.');
+      const words = String(text ?? '').trim();
+      if (words.length > 4000) throw new TodoError('Keep your instructions under 4,000 characters.');
+      if (words && !row.allow_text) throw new TodoError('This question takes one of its choices only, not your own words.');
+      if (!picked && !words) throw new TodoError('Pick one of the choices, or write what you want done.');
+      if (standing && !row.can_stand) throw new TodoError('This question does not offer “use this answer from now on”.');
+      const at = this.stamp();
+      // The grace time runs from when the answer reached the server, so an answer made offline
+      // can still be taken back for a moment once it arrives.
+      const release = new Date(this.now().getTime() + this.askGraceMs).toISOString();
+      this.db
+        .prepare("UPDATE asks SET status = 'answered', answer_option = ?, answer_text = ?, standing = ?, verified = ?, answered_at = ?, release_at = ? WHERE id = ?")
+        .run(picked?.id ?? null, words, standing ? 1 : 0, verified ? 1 : 0, at, release, id);
+      const said = [picked?.label, words ? `“${words}”` : ''].filter(Boolean).join(' · ');
+      // The history says that the PIN was checked for this answer. It never says what the PIN is.
+      this.note(row.task_id, 'you', `Answered A-${id} “${row.question}”: ${said}${standing ? ' (use this answer from now on)' : ''}${row.protected ? ' (PIN checked)' : ''}`, at);
+    });
+    this.emit();
+    const ask = this.getAsk(id);
+    this.emitAsk({ type: 'answered', actor: 'you', ask, task: this.getTask(ask.task_id) });
+    return ask;
+  }
+
+  /** The owner takes an answer back. Possible only during the grace time, before any agent has seen it. */
+  retractAnswer(idLike) {
+    const id = parseAskId(idLike);
+    const already = this.transaction(() => {
+      const row = this.rawAsk(id);
+      if (!row) throw new TodoError(`There is no question A-${id}.`, 'not_found');
+      if (row.status === 'open') return true;
+      if (row.status === 'withdrawn') throw new TodoError('That question has been withdrawn.', 'conflict');
+      if (row.release_at <= this.now().toISOString()) throw new TodoError('It is too late to take that answer back: it has been passed on to the agent that asked.', 'conflict');
+      this.db
+        .prepare("UPDATE asks SET status = 'open', answer_option = NULL, answer_text = '', standing = 0, verified = 0, answered_at = NULL, release_at = NULL WHERE id = ?")
+        .run(id);
+      this.note(row.task_id, 'you', `Took back the answer to A-${id}`);
+      return false;
+    });
+    const ask = this.getAsk(id);
+    if (!already) {
+      this.emit();
+      this.emitAsk({ type: 'retracted', actor: 'you', ask, task: this.getTask(ask.task_id) });
+    }
+    return { ask, already };
+  }
+
+  /**
+   * The answers feed: answers past their grace time that no agent has acknowledged yet, oldest
+   * first, each with its task. An answer that was taken back is never here. Reading changes
+   * nothing, so it is safe to read again after a crash. `includeDelivered` adds the acknowledged
+   * ones too (the most recent 200 answers in all).
+   */
+  listAnswers({ category, includeDelivered = false } = {}) {
+    const where = ["a.status = 'answered'", 'a.release_at <= ?'];
+    const params = [this.now().toISOString()];
+    if (!includeDelivered) where.push('a.delivered_at IS NULL');
+    if (category !== undefined && category !== null && category !== '' && category !== 'all') {
+      where.push('t.category_id = ?');
+      params.push(this.resolveCategory(category).id);
+    }
+    const rows = this.db
+      .prepare(`SELECT a.* FROM asks a JOIN tasks t ON t.id = a.task_id WHERE ${where.join(' AND ')} ORDER BY a.answered_at DESC, a.id DESC LIMIT 200`)
+      .all(...params)
+      .reverse();
+    const now = this.now();
+    return rows.map((row) => ({ ...this.presentAsk(row, now), task: this.getTask(row.task_id) }));
+  }
+
+  /** An agent confirms it has an answer, so the feed stops listing it. Safe to repeat. */
+  ackAnswer(idLike, actor = 'agent') {
+    const id = parseAskId(idLike);
+    const already = this.transaction(() => {
+      const row = this.rawAsk(id);
+      if (!row) throw new TodoError(`There is no question A-${id}.`, 'not_found');
+      if (row.status !== 'answered' || row.release_at > this.now().toISOString()) throw new TodoError(`A-${id} has no answer to acknowledge yet.`, 'conflict');
+      if (row.delivered_at) return true;
+      this.db.prepare('UPDATE asks SET delivered_at = ?, delivered_to = ? WHERE id = ?').run(this.now().toISOString(), actor, id);
+      // So the owner can see that what they said arrived.
+      this.note(row.task_id, actor, `Picked up your answer to A-${id}`, this.now().toISOString());
+      return false;
+    });
+    if (!already) this.emit();
+    return { ask: this.getAsk(id), already };
+  }
+
+  /**
+   * What the owner's app shows: questions still open on tasks that are on the list, and those
+   * answered a moment ago, which can still be taken back. The asker's private context is left out.
+   */
+  ownerAsks() {
+    const now = this.now();
+    return this.db
+      .prepare(
+        `SELECT a.* FROM asks a JOIN tasks t ON t.id = a.task_id
+         WHERE t.status IN ('inbox','open','waiting') AND (a.status = 'open' OR (a.status = 'answered' AND a.release_at > ?))
+         ORDER BY a.id`,
+      )
+      .all(now.toISOString())
+      .map((row) => this.forOwner(this.presentAsk(row, now)));
+  }
+
+  /** A question as the owner's app gets it: without the asker's private context. */
+  forOwner(ask) {
+    const { context, pending, withdrawn, ...rest } = ask;
+    return rest;
+  }
+
+  /** How many questions are waiting for the owner, by kind. */
+  askCounts() {
+    const rows = this.db
+      .prepare("SELECT a.kind, COUNT(*) AS n FROM asks a JOIN tasks t ON t.id = a.task_id WHERE a.status = 'open' AND t.status IN ('inbox','open','waiting') GROUP BY a.kind")
+      .all();
+    const counts = { choice: 0, approve: 0 };
+    for (const row of rows) counts[row.kind] = row.n;
+    return { ...counts, total: counts.choice + counts.approve };
+  }
+
+  /**
+   * For each task, as agents may see it: `open`, the question it is waiting on, and `last`,
+   * the most recent answer that is past its grace time. An answer the owner could still take
+   * back shows as a question that is still open.
+   * @returns {Map<number, {open: object|null, last: object|null}>}
+   */
+  askIndex(taskIds = null) {
+    const now = this.now();
+    const wanted = taskIds ? new Set(taskIds) : null;
+    const rows = wanted && wanted.size <= 20
+      ? [...wanted].flatMap((id) => this.db.prepare("SELECT * FROM asks WHERE task_id = ? AND status != 'withdrawn' ORDER BY id").all(id))
+      : this.db.prepare("SELECT * FROM asks WHERE status != 'withdrawn' ORDER BY id").all();
+    const index = new Map();
+    for (const row of rows) {
+      if (wanted && !wanted.has(row.task_id)) continue;
+      const ask = this.presentAsk(row, now);
+      const entry = index.get(row.task_id) ?? { open: null, last: null };
+      if (ask.pending) entry.open = { ...ask, status: 'open', answer: null };
+      else if (!entry.last || ask.answer.answered_at >= entry.last.answer.answered_at) entry.last = ask;
+      index.set(row.task_id, entry);
+    }
+    return index;
+  }
+
+  /** Who set each finished task done: the actor's name from the log ("you" is the owner). */
+  completedBy(taskIds) {
+    const out = new Map();
+    for (const id of taskIds) {
+      const rows = this.db.prepare("SELECT actor, kind, changes FROM activity WHERE task_id = ? AND kind IN ('create','update') ORDER BY id").all(id);
+      for (const row of rows) {
+        if (row.kind === 'create') { if (!out.has(id)) out.set(id, row.actor); continue; }
+        if (row.changes && JSON.parse(row.changes).status?.[1] === 'done') out.set(id, row.actor);
+      }
+    }
+    return out;
+  }
+
   // ---- devices that receive push notifications ----
 
   pushSubscriptions() {
@@ -1365,7 +1864,7 @@ export class Store {
   }
 
   savePushSubscription({ endpoint, p256dh, auth, label = '', prefs = {} }) {
-    const clean = { morning: prefs.morning !== false, agents: prefs.agents !== false, timer: prefs.timer !== false, ready: prefs.ready !== false };
+    const clean = { morning: prefs.morning !== false, agents: prefs.agents !== false, timer: prefs.timer !== false, ready: prefs.ready !== false, asks: prefs.asks !== false };
     this.db
       .prepare(
         `INSERT INTO push_subscriptions (endpoint, p256dh, auth, label, prefs, created_at) VALUES (?, ?, ?, ?, ?, ?)

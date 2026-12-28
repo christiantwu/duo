@@ -2,8 +2,9 @@
 // category management and the sample-list banner. Each design themes them with CSS variables.
 import {
   state, actions, subscribe, onSync, flush, dismissProblems, URGENCIES, URGENCY_LABEL, isDemo, esc, dueInfo, shortDate, addDays, timeAgo, actorName,
-  parseQuickAdd, withContext, categoryById, fmtDuration, tickTimers, splitChain, unfinished, freesCount, nowReason, compare, groups,
+  parseQuickAdd, withContext, categoryById, fmtDuration, tickTimers, splitChain, unfinished, freesCount, nowReason, compare, groups, askFor, lockPause, pauseNote,
 } from './core.js';
+import { askCard, bindAsks, restoreAskDrafts, writingAnswer } from './asks.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 
@@ -392,6 +393,7 @@ export async function openSheet(idLike) {
         </header>
         <div class="sheet-body">
           <textarea class="sheet-title" rows="1" aria-label="Title" maxlength="300"></textarea>
+          <div data-part="ask" hidden></div>
           <div data-part="top"></div>
           <div class="field" data-part="links"></div>
           <div class="field" data-part="time"></div>
@@ -426,8 +428,22 @@ export async function openSheet(idLike) {
   const chip = (group, value, label, active, style = '') =>
     `<button type="button" class="chip ${active ? 'is-on' : ''}" data-set="${group}" data-value="${esc(value)}" style="${style}" aria-pressed="${active}">${esc(label)}</button>`;
 
+  // A question an agent is waiting on you for, answered right here.
+  function renderAsk() {
+    const part = $('[data-part="ask"]', wrap);
+    if (writingAnswer(part)) return; // not under your fingers; it catches up when you leave the box
+    const ask = askFor(task.id);
+    const html = ask ? askCard(ask, { heading: true }) : '';
+    part.hidden = !ask;
+    if (part.dataset.html === html) return;
+    part.dataset.html = html;
+    part.innerHTML = html;
+    restoreAskDrafts(part);
+  }
+
   function render() {
     const active = ['inbox', 'open', 'waiting'].includes(task.status);
+    renderAsk();
     $('.sheet-ref', wrap).textContent = task.ref;
     $('.sheet-state', wrap).textContent = task.held ? 'Blocked' : STATUS_LABEL[task.status] + (task.status === 'waiting' && task.waiting_on ? ` on ${task.waiting_on}` : '');
     $('.sheet', wrap).dataset.status = task.status;
@@ -727,7 +743,13 @@ export async function openSheet(idLike) {
     if (set) {
       const { set: field, value } = set.dataset;
       if (set.classList.contains('is-on') && field !== 'due_date') return undefined;
-      return save({ [field]: value === '' ? null : value });
+      await save({ [field]: value === '' ? null : value });
+      // Where only your tasks, or only the agents', are showing, a task that changes hands leaves
+      // the list behind this editor. Say where it went.
+      if (field === 'owner' && task.owner === value && state.who !== 'all' && task.status !== 'inbox') {
+        toast(value === 'agent' ? 'Handed to an agent. It is under Agents now.' : 'Yours again. It is under Mine now.');
+      }
+      return undefined;
     }
     const action = event.target.closest('[data-do]')?.dataset.do;
     if (action === 'complete' || action === 'drop') {
@@ -766,6 +788,7 @@ export async function openSheet(idLike) {
     const field = event.target.dataset.date;
     if (field) save({ [field]: event.target.value || null });
   });
+  bindAsks($('[data-part="ask"]', wrap), { onError: showError, onChange: renderAsk, onSetPin: openPin });
   title.addEventListener('input', () => grow(title));
   title.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') { event.preventDefault(); title.blur(); }
@@ -806,6 +829,7 @@ export async function openSheet(idLike) {
   // Show edits made elsewhere (an agent, another device) while the editor is open.
   let refreshTimer;
   const unsubscribe = subscribe(() => {
+    renderAsk();
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(async () => {
       if (!sheet || sheet.id !== task.id) return;
@@ -1101,6 +1125,111 @@ export function openCategories() {
   document.body.append(wrap);
 }
 
+// ---- the PIN for locked questions ----
+
+/**
+ * Set the PIN, or change it. Opened from the ⋯ menu, and from a locked question when no PIN is
+ * set yet. What is typed here goes to the server once, with the request, and is not kept.
+ */
+export function openPin() {
+  $('.dialog-wrap:not(.is-leaving)')?.remove();
+  const wrap = el(`
+    <div class="dialog-wrap">
+      <div class="sheet-backdrop" data-close></div>
+      <section class="dialog dialog-pin" role="dialog" aria-modal="true" aria-label="PIN for locked questions">
+        <header class="sheet-head"><span class="sheet-ref">PIN for locked questions</span><span class="sheet-state"></span><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></header>
+        <form class="pin-form" autocomplete="off" novalidate></form>
+      </section>
+    </div>`);
+  const form = $('form', wrap);
+  const box = (name, label) => `<label class="pin-field"><span>${label}</span><input class="input pin-box" name="${name}" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="6 digits"></label>`;
+  let problem = '';
+  const render = () => {
+    const lock = state.lock ?? {};
+    const paused = lock.ready && lockPause() > 0;
+    const since = lock.set_at ? new Date(lock.set_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+    const sample = lock.sample_pin ? `<p class="pin-sample">This is the sample list. Its PIN is <b>${esc(lock.sample_pin)}</b>.</p>` : '';
+    const about = lock.ready
+      ? `<p><b>A PIN is set</b>${since ? ` (since ${esc(since)})` : ''}. You type it each time you answer a locked question.</p>
+         <p>To change it, type the current PIN and then the new one.</p>`
+      : `<p>Some questions from agents are <b>locked</b>: the ones that pay, file, sign or delete something. Answering one takes this PIN, typed each time.</p>
+         <p>Choose 6 digits you will remember. Five wrong tries in a row pause locked questions for 15 minutes.</p>`;
+    const forgot = `<p class="pin-forgot">${lock.ready ? 'Forgotten it? It' : 'If you ever forget it, it'} cannot be reset from the app. On the computer that runs your list, run <code>node src/reset-pin.js</code> in the app’s folder, then set a new PIN here.</p>`;
+    form.innerHTML = `
+      <div class="pin-about">${about}${sample}</div>
+      ${paused ? `<p class="ask-lock" role="note">${esc(pauseNote())}</p>` : `
+        <div class="pin-fields">
+          ${lock.ready ? box('current', 'Current PIN') : ''}
+          ${box('pin', lock.ready ? 'New PIN' : 'PIN')}
+          ${box('again', lock.ready ? 'New PIN again' : 'PIN again')}
+        </div>`}
+      <p class="pin-problem" role="alert" ${problem ? '' : 'hidden'}>${esc(problem)}</p>
+      ${forgot}
+      <div class="ask-actions">
+        <button type="button" class="btn" data-close>${paused ? 'Close' : 'Cancel'}</button>
+        ${paused ? '' : `<button type="submit" class="btn btn-primary">${lock.ready ? 'Change PIN' : 'Set PIN'}</button>`}
+      </div>`;
+  };
+  const close = () => {
+    document.removeEventListener('keydown', onKey, true);
+    unsubscribe();
+    leave(wrap);
+  };
+  const onKey = (event) => {
+    if (event.key === 'Escape') { event.stopPropagation(); close(); }
+  };
+  // What kind of form this is (set, change, paused) follows the list: a PIN set on another
+  // device, or a pause running out, shows here too. Never while you are typing.
+  let shape = '';
+  const shapeNow = () => `${state.lock?.ready}|${lockPause() > 0}|${state.lock?.sample_pin ?? ''}`;
+  const unsubscribe = subscribe(() => {
+    if (shapeNow() === shape || form.contains(document.activeElement)) return;
+    shape = shapeNow();
+    render();
+  });
+  wrap.addEventListener('click', (event) => {
+    if (event.target.closest('[data-close]')) close();
+  });
+  form.addEventListener('input', (event) => {
+    if (!event.target.matches('.pin-box')) return;
+    const digits = event.target.value.replace(/\D/g, '').slice(0, 6);
+    if (digits !== event.target.value) event.target.value = digits;
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const value = (name) => form.elements[name]?.value ?? '';
+    const changing = !!form.elements.current;
+    const fail = (message, field) => {
+      problem = message;
+      const pin = value('pin');
+      const again = value('again');
+      shape = shapeNow();
+      render();
+      // Keep what was typed for the new PIN unless that is what was wrong; the current PIN is always typed again.
+      if (field !== 'pin' && form.elements.pin) { form.elements.pin.value = pin; form.elements.again.value = again; }
+      form.elements[field]?.focus();
+    };
+    if (changing && !/^\d{6}$/.test(value('current'))) return fail('Type your current PIN: 6 digits.', 'current');
+    if (!/^\d{6}$/.test(value('pin'))) return fail('A PIN is exactly 6 digits.', 'pin');
+    if (value('pin') !== value('again')) return fail('The two do not match. Type the new PIN the same way twice.', 'pin');
+    const submit = $('[type="submit"]', form);
+    submit.disabled = true;
+    try {
+      const { changed } = await actions.setPin({ pin: value('pin'), current: value('current') });
+      close();
+      toast(changed ? 'PIN changed. Use the new one from now on.' : 'PIN set. You will type it for each locked question.');
+    } catch (error) {
+      fail(error.message, error.status === 403 ? 'current' : 'pin');
+    }
+    return undefined;
+  });
+  document.addEventListener('keydown', onKey, true);
+  shape = shapeNow();
+  render();
+  document.body.append(wrap);
+  form.querySelector('.pin-box')?.focus();
+}
+
 // ---- app menu and sample-list banner ----
 
 /** The ⋯ menu. `extra` lets a design add its own entries, such as a theme picker. */
@@ -1109,6 +1238,7 @@ export function appMenu(anchor, extra = []) {
   menu(anchor, [
     ...extra,
     { label: 'Categories…', onSelect: openCategories },
+    { label: 'PIN for locked questions…', hint: state.lock?.ready ? 'Change it' : 'Not set yet', onSelect: openPin },
     { label: 'Switch design', onSelect: () => { location.href = '../?pick'; } },
     { separator: true },
     ...(isDemo
@@ -1185,6 +1315,7 @@ export function meta(task, { category = state.filter === 'all', waitingOn = true
   const bits = [];
   const cat = categoryById(task.category_id);
   if (category && cat) bits.push(`<span class="m-cat"><i class="swatch" style="background:${esc(cat.color)}"></i>${esc(cat.name)}</span>`);
+  if (askFor(task.id)?.status === 'open') bits.push('<span class="m-ask">Needs you</span>');
   if (waitingOn && task.status === 'waiting') bits.push(`<span class="m-wait">Waiting on ${esc(task.waiting_on || 'someone')}</span>`);
   // Held back by another task: name it, so a hidden task always says what it is waiting for.
   const before = unfinished(task);

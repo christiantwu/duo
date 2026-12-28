@@ -45,7 +45,7 @@ async function readState() {
   return { kind: 'on', endpoint: subscription.endpoint, prefs: server.prefs };
 }
 
-async function turnOn(prefs = { morning: true, agents: true, timer: true, ready: true }) {
+async function turnOn(prefs = { morning: true, agents: true, asks: true, timer: true, ready: true }) {
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') throw new Error(permission === 'denied' ? 'Notifications were blocked. Allow them for this app in the browser, then try again.' : 'Notifications were not allowed.');
   const { registration, subscription: existing } = await currentSubscription();
@@ -85,11 +85,12 @@ export function openNotifications() {
     }
     if (state.kind === 'off') {
       return `<p class="notify-text">Get a notification on this device:</p>
-        <ul class="notify-points"><li>each morning at 7:00, with what is in Now</li><li>when an agent adds, changes or completes something on your list</li><li>when a task that was waiting for another one becomes ready</li><li>while a timer runs, with Stop and Done buttons</li></ul>
+        <ul class="notify-points"><li>each morning at 7:00, with what is in Now</li><li>when an agent needs a decision or an OK from you</li><li>when an agent adds, changes or completes something on your list</li><li>when a task that was waiting for another one becomes ready</li><li>while a timer runs, with Stop and Done buttons</li></ul>
         <div class="notify-actions"><button type="button" class="btn btn-primary btn-big" data-do="on" ${busy ? 'disabled' : ''}>Turn on for this device</button></div>`;
     }
     return `<p class="notify-text"><b>On for this device.</b> Choose what you get:</p>
-      <label class="notify-toggle"><input type="checkbox" data-pref="morning" ${state.prefs.morning ? 'checked' : ''}><span>Morning summary at 7:00<small>What is in Now, split by category. Skipped when there is nothing to report.</small></span></label>
+      <label class="notify-toggle"><input type="checkbox" data-pref="morning" ${state.prefs.morning ? 'checked' : ''}><span>Morning summary at 7:00<small>What needs you and what is in Now, split by category. Skipped when there is nothing to report.</small></span></label>
+      <label class="notify-toggle"><input type="checkbox" data-pref="asks" ${state.prefs.asks !== false ? 'checked' : ''}><span>When an agent needs you<small>A question to decide, or work that is ready for your OK. Several at once arrive as one notification. An OK that is not locked can be given from the notification.</small></span></label>
       <label class="notify-toggle"><input type="checkbox" data-pref="agents" ${state.prefs.agents ? 'checked' : ''}><span>When an agent changes my list<small>One notification per burst of changes, not one per change.</small></span></label>
       <label class="notify-toggle"><input type="checkbox" data-pref="ready" ${state.prefs.ready !== false ? 'checked' : ''}><span>When a blocked task becomes ready<small>A task that waits for another one stays off the list. This tells you when it comes back, or when what it waited for was dropped.</small></span></label>
       <label class="notify-toggle"><input type="checkbox" data-pref="timer" ${state.prefs.timer !== false ? 'checked' : ''}><span>While a timer runs<small>A notification that stays put, with Stop and Done buttons. Also a nudge at 90 minutes and a notice if it stops itself at 8 hours.</small></span></label>

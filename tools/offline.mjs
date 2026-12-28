@@ -46,7 +46,10 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
   console.log(`\n${name}`);
   const browser = await engine.launch();
   await api('POST', '/reset');
-  const context = await browser.newContext({ viewport: { width: 412, height: 1600 }, timezoneId: 'America/Los_Angeles' });
+  // Tall enough to show the questions from agents and the list under them without scrolling.
+  const context = await browser.newContext({ viewport: { width: 412, height: 4400 }, timezoneId: 'America/Los_Angeles' });
+  // These checks follow the whole list, so they look at everyone's tasks, not only the owner's.
+  await context.addInitScript(() => { if (!localStorage.getItem('duo.who')) localStorage.setItem('duo.who', 'all'); });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
@@ -230,6 +233,52 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
     await page.click('#tabs [data-tab="list"]');
     await page.waitForFunction(() => /12 changes saved on this device/.test(document.querySelector('.status-offline')?.textContent ?? ''));
   });
+  const question = (await api('GET', '/asks')).asks.find((ask) => ask.question.startsWith('Which dentist appointment'));
+  const card = page.locator(`#needs [data-ask="${question.id}"]`);
+  await check('offline: a question from an agent can be answered, the answer waits on the device, and Undo takes it back', async () => {
+    await page.waitForSelector('.toast', { state: 'detached', timeout: 9000 }).catch(() => {});
+    await card.locator('[data-ask-option="thu"]').click();
+    await page.waitForSelector(`#needs [data-ask="${question.id}"].is-answered`);
+    assert.match(await card.textContent(), /Answered: Thursday 4:30 pm/);
+    assert.match(await card.textContent(), /Kept on this device\. It is sent when you are back online\./);
+    await page.waitForFunction(() => /13 changes saved on this device/.test(document.querySelector('.status-offline')?.textContent ?? ''));
+    // Undo, while it is still only on this device, simply takes it out of the queue.
+    await card.locator('[data-ask-undo]').click();
+    await page.waitForSelector(`#needs [data-ask="${question.id}"]:not(.is-answered)`);
+    await page.waitForFunction(() => /12 changes saved on this device/.test(document.querySelector('.status-offline')?.textContent ?? ''));
+    // Answer again, this time with a few words as well.
+    await card.locator('[data-ask-text]').fill('After 5 if they can');
+    await card.locator('[data-ask-option="thu"]').click();
+    await page.waitForSelector(`#needs [data-ask="${question.id}"].is-answered`);
+    assert.match(await card.textContent(), /Answered: Thursday 4:30 pm · “After 5 if they can”/);
+    await page.waitForFunction(() => /13 changes saved on this device/.test(document.querySelector('.status-offline')?.textContent ?? ''));
+    assert.equal((await api('GET', '/asks')).asks.find((ask) => ask.id === question.id).status, 'open', 'the server has not heard of it');
+    assert.equal(app.demo.listAnswers().length, 0, 'and neither has any agent');
+  });
+  await check('offline: a locked question is not answered and its PIN is not kept; it waits for a connection', async () => {
+    const locked = (await api('GET', '/asks')).asks.find((ask) => ask.protected);
+    const lockedCard = page.locator(`#needs [data-ask="${locked.id}"]`);
+    await lockedCard.locator('[data-ask-pin]').fill('246810');
+    await lockedCard.locator('.ask-option.is-main').click();
+    await page.waitForSelector('.toast:has-text("This question is locked, so answering it needs a connection.")');
+    assert.equal(await lockedCard.locator('.is-answered, [data-ask-undo]').count(), 0, 'it does not show as answered');
+    assert.equal(await lockedCard.locator('[data-ask-pin]').inputValue(), '');
+    assert.match(await page.locator('.status-offline').textContent(), /13 changes saved on this device/, 'nothing was added to what waits to be sent');
+    const kept = await page.evaluate(async () => {
+      let text = '';
+      for (const { name } of await indexedDB.databases()) {
+        const db = await new Promise((done, fail) => { const request = indexedDB.open(name); request.onsuccess = () => done(request.result); request.onerror = () => fail(request.error); });
+        for (const store of db.objectStoreNames) {
+          if (store === 'kv') continue; // this device's copy of the list, where the sample page's own PIN is printed
+          text += JSON.stringify(await new Promise((done) => { const request = db.transaction(store).objectStore(store).getAll(); request.onsuccess = () => done(request.result); }));
+        }
+        db.close();
+      }
+      return text;
+    });
+    assert.ok(kept.includes('/asks/') && !kept.includes('246810') && !/"pin"/.test(kept), 'the waiting changes hold the earlier answer and no PIN');
+    assert.equal((await api('GET', '/asks')).asks.find((ask) => ask.id === locked.id).status, 'open');
+  });
   await check('offline: everything is still there after closing and reopening the app', async () => {
     await page.reload();
     await page.waitForSelector('[data-task]', { timeout: 8000 });
@@ -239,7 +288,8 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
     await row('Buy paint and rollers').waitFor();
     assert.equal(await row('Choose paint colors for the hallway').count(), 0);
     assert.equal(await page.locator('[data-drop="soon"] [data-task] .task-title').first().textContent(), 'Offline idea', 'where it was dragged to');
-    await page.waitForFunction(() => /12 changes saved on this device/.test(document.querySelector('.status-offline')?.textContent ?? ''));
+    await page.waitForFunction(() => /13 changes saved on this device/.test(document.querySelector('.status-offline')?.textContent ?? ''));
+    assert.match(await card.textContent(), /Answered: Thursday 4:30 pm · “After 5 if they can”/, 'the answer given offline is still showing');
     assert.equal((await task(paint.id)).status, 'open', 'nothing has reached the server yet');
   });
 
@@ -249,7 +299,7 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
 
   await context.setOffline(false);
   await check('back online: the changes are sent by themselves and the notice goes away', async () => {
-    await page.waitForSelector('.toast:has-text("Sent 12 changes made offline. One was set aside because a newer change was already there.")', { timeout: 30000 });
+    await page.waitForSelector('.toast:has-text("Sent 13 changes made offline. One was set aside because a newer change was already there.")', { timeout: 30000 });
     await page.waitForSelector('.status-offline', { state: 'detached', timeout: 5000 });
     const idea = await byTitle('Offline idea');
     assert.equal(idea.status, 'open');
@@ -266,6 +316,11 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
     assert.equal((await byTitle('Buy paint and rollers')).blocked, false);
     const [first, second] = [await byTitle('Offline first, renamed'), await byTitle('Offline second')];
     assert.deepEqual(second.blocked_by.map((b) => b.id), [first.id]);
+    // The answer given offline arrived as the owner's, word for word. It is passed on to the
+    // agent a few seconds after it arrives, not before.
+    const answered = app.demo.getAsk(question.id);
+    assert.equal(answered.status, 'answered');
+    assert.deepEqual([answered.answer.option, answered.answer.text, answered.answer.standing, answered.answer.verified], ['thu', 'After 5 if they can', false, false]);
     await page.waitForFunction((ref) => [...document.querySelectorAll('#view .task')].some((node) => node.textContent.includes('Offline idea') && !node.textContent.includes('Not sent yet')), null);
   });
   await check('time tracked offline arrived with its real length, and the running timer is still running', async () => {
@@ -298,6 +353,9 @@ for (const [name, engine] of [['chromium', chromium], ['firefox', firefox]]) {
     await pause(500);
     const all = await tasks('all');
     for (const title of ['Offline idea', 'Offline first, renamed', 'Offline second', 'Rent a skip']) assert.equal(all.filter((t) => t.title === title).length, 1, title);
+    const notes = (await task(question.task_id)).activity.filter((entry) => entry.text.startsWith(`Answered A-${question.id}`));
+    assert.equal(notes.length, 1, 'the answer given offline was recorded once');
+    assert.equal(notes[0].actor, 'you');
     assert.equal(await page.locator('.status-bar').count(), 0);
     const left = await page.evaluate(() => new Promise((done) => { const open = indexedDB.open('todo-demo'); open.onsuccess = () => { const all = open.result.transaction('outbox').objectStore('outbox').getAll(); all.onsuccess = () => done(all.result.length); }; }));
     assert.equal(left, 0, 'nothing is left waiting on the device');

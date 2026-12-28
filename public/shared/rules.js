@@ -193,7 +193,7 @@ function setLinks(list, task, ids) {
 function newTask(list, input, id, at) {
   const category = categoryOf(list, input.category);
   const task = {
-    id, ref: 'New', title: cleanTitle(input.title), notes: String(input.notes ?? '').trim(),
+    id, ref: 'New', key: null, title: cleanTitle(input.title), notes: String(input.notes ?? '').trim(),
     category_id: category?.id ?? null, category: category?.name ?? null,
     urgency: input.urgency || null, status: input.status ?? 'inbox', waiting_on: String(input.waiting_on ?? '').trim(),
     owner: input.owner ?? 'me', due_date: input.due_date || null, not_before: input.not_before || null,
@@ -340,6 +340,30 @@ export function applyLocal(list, op, out = {}) {
       else input[key] = before;
     }
     updateTask(list, task, input, op.at, out);
+    return out;
+  }
+  // ---- questions from agents ----
+  if (op.method === 'POST' && segments[0] === 'asks' && (segments[2] === 'answer' || segments[2] === 'retract')) {
+    const ask = (list.asks ?? []).find((item) => item.id === Number(segments[1]));
+    if (!ask) throw new RuleError('That question is no longer on this device.');
+    out.ask = ask;
+    if (segments[2] === 'retract') {
+      ask.status = 'open';
+      ask.answer = null;
+      return out;
+    }
+    if (ask.status !== 'open') throw new RuleError('That question has already been answered.');
+    // A locked question is answered live, with proof that it is you; it is never kept for later.
+    if (ask.protected) throw new RuleError('This question is locked, so answering it needs a connection.');
+    const given = body.option !== null && body.option !== undefined && body.option !== '';
+    const picked = given ? ask.options.find((option) => option.id === String(body.option)) : null;
+    if (given && !picked) throw new RuleError('That is not one of the choices for this question.');
+    const words = String(body.text ?? '').trim();
+    if (words && !ask.allow_text) throw new RuleError('This question takes one of its choices only, not your own words.');
+    if (!picked && !words) throw new RuleError('Pick one of the choices, or write what you want done.');
+    if (body.standing && !ask.can_stand) throw new RuleError('This question does not offer “use this answer from now on”.');
+    ask.status = 'answered';
+    ask.answer = { option: picked?.id ?? null, option_label: picked?.label ?? null, text: words, standing: !!body.standing, verified: false, answered_at: op.at, unsent: true };
     return out;
   }
   // ---- time ----

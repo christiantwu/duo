@@ -14,9 +14,10 @@ import { fileURLToPath } from 'node:url';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { Store, TodoError, systemTimeZone } from './store.js';
 import { buildMcpServer } from './mcp.js';
-import { resetDemo, seedDemo } from './seed.js';
+import { resetDemo, seedDemo, sampleLock, SAMPLE_PIN } from './seed.js';
 import * as webpush from 'web-push';
-import { createActivityNotifier, createPusher, createReadyNotifier, isPushEndpoint, loadVapidKeys, timerRunningNotification, timerStoppedNotification } from './push.js';
+import { createActivityNotifier, createAskNotifier, createPusher, createReadyNotifier, isPushEndpoint, loadVapidKeys, timerRunningNotification, timerStoppedNotification } from './push.js';
+import { createOwnerProof } from './proof.js';
 import { checkTimers } from './timers.js';
 
 const PUBLIC_DIR = resolve(fileURLToPath(new URL('../public', import.meta.url)));
@@ -104,8 +105,16 @@ function agentName(value) {
 
 /** Keep log lines small: long text is cut, nothing else is dropped. */
 function summarise(args) {
-  return Object.fromEntries(Object.entries(args).map(([key, value]) => [key, typeof value === 'string' && value.length > 120 ? `${value.slice(0, 117)}...` : value]));
+  const short = (value) => {
+    if (typeof value === 'string') return value.length > 120 ? `${value.slice(0, 117)}...` : value;
+    if (value && typeof value === 'object' && JSON.stringify(value).length > 400) return `${JSON.stringify(value).slice(0, 397)}...`;
+    return value;
+  };
+  return Object.fromEntries(Object.entries(args).map(([key, value]) => [key, short(value)]));
 }
+
+/** The HTTP status for a rule that said no. */
+const refusal = (error) => ({ not_found: 404, conflict: 409, locked: 403 })[error.code] ?? 400;
 
 /**
  * Only answer requests addressed to this machine or its tailnet name, and only accept writes
@@ -139,16 +148,42 @@ export function createApp(options = {}) {
   try {
     if (process.env.PASEO_PREVIEW_ORIGIN) allowedHosts.push(new URL(process.env.PASEO_PREVIEW_ORIGIN).hostname.toLowerCase());
   } catch { /* ignore a malformed value */ }
-  const storeOptions = { timeZone, now: options.now };
+  const storeOptions = { timeZone, now: options.now, askGraceSeconds: options.askGraceSeconds };
 
   const demo = new Store(memory ? ':memory:' : join(dataDir, 'demo.db'), storeOptions);
   if (demo.listTasks({ status: 'all' }).length === 0) seedDemo(demo);
+  // A sample list from before there was a PIN gets the sample one, so its locked question can be tried.
+  if (!demo.lockRow()) demo.saveLock(sampleLock(), { quiet: true });
   const real = demoOnly ? null : new Store(memory ? ':memory:' : join(dataDir, 'todo.db'), storeOptions);
 
   // Push notifications, for the real list only. Agent activity is gathered into short bursts.
   let pusher = null;
+  // The lock on protected questions (see proof.js): each list has its own PIN, so the sample
+  // list's PIN, which is printed on its page, opens nothing on the real one. A PIN being set or
+  // changed, and a run of wrong tries, are told to every device that takes notifications,
+  // whatever else it has switched off: if it was not you, you want to know.
+  const LOCK_NOTICES = {
+    set: { title: 'A PIN was set for locked questions', body: 'If that was not you, reset it on the machine that runs your list.' },
+    changed: { title: 'The PIN for locked questions was changed', body: 'If that was not you, reset it on the machine that runs your list.' },
+    paused: { title: 'Five wrong PIN tries', body: 'Locked questions are paused for 15 minutes. If that was not you, someone else tried to answer one.' },
+  };
+  const proofs = new Map([[demo, createOwnerProof({ store: demo, cost: options.pinCost })]]);
+  if (real) {
+    proofs.set(real, createOwnerProof({
+      store: real,
+      cost: options.pinCost,
+      onEvent: (type) => pusher?.notify({ ...LOCK_NOTICES[type], url: '/', tag: 'lock' }).catch(() => {}),
+    }));
+  }
+  /** What a page may know about a list's lock. The sample list also says its PIN while it is still the sample one. */
+  const lockOf = (store) => {
+    const lock = proofs.get(store).describe();
+    if (store === demo) lock.sample_pin = store.lockRow()?.hash === sampleLock().hash ? SAMPLE_PIN : null;
+    return lock;
+  };
   let notifier = null;
   let readyNotifier = null;
+  let askNotifier = null;
   if (real) {
     const configDir = options.configDir ?? process.env.TODO_CONFIG_DIR ?? join(homedir(), '.config/todo');
     const keys = options.pushKeys ?? (memory ? webpush.generateVAPIDKeys() : loadVapidKeys(configDir));
@@ -158,6 +193,14 @@ export function createApp(options = {}) {
     // A task that was waiting for another one is hidden until then, so its release is announced.
     readyNotifier = createReadyNotifier({ pusher, quietMs: options.readyQuietMs });
     real.onRelease((event) => readyNotifier.record(event));
+    // Questions for you get one notice of their own, however many an agent asks together. The
+    // task a question sits on is not announced a second time as "an agent changed a task".
+    askNotifier = createAskNotifier({ pusher, store: real, quietMs: options.askQuietMs });
+    real.onAsk((event) => {
+      if (event.type !== 'asked') return;
+      notifier.cover(event.actor, event.task.id);
+      askNotifier.record(event);
+    });
     // Your timer starting or stopping pins or clears a notification on devices that want it.
     real.onTimer(({ type, entry }) => {
       if (entry.who !== 'you') return;
@@ -236,6 +279,9 @@ export function createApp(options = {}) {
       tasks: store.listTasks(),
       timer: store.runningTimer('you'),
       review: store.timeToReview('you'),
+      // Questions agents have put to you, and whether locked ones can be answered here yet.
+      asks: store.ownerAsks(),
+      lock: lockOf(store),
     };
   }
 
@@ -244,10 +290,30 @@ export function createApp(options = {}) {
    * calls these one at a time over HTTP; a device that was offline sends a batch of them to
    * /api/sync, and each is run through here exactly as if it had arrived on its own.
    */
-  function route({ method, segments, query, body, actor, store, isDemo, base = null }) {
+  function route({ method, segments, query, body, actor, store, isDemo, base = null, replay = false, verified = false }) {
     const [first, second, third] = segments;
 
     if (first === 'state' && method === 'GET') return [200, stateOf(store, isDemo)];
+    // Questions agents have put to you. Answering one is done here, from your own app, and
+    // nowhere else: the agent tools have no way to do it. It is always logged as yours,
+    // whatever name the request carries.
+    if (first === 'asks') {
+      if (!second && method === 'GET') return [200, { asks: store.ownerAsks(), lock: lockOf(store) }];
+      if (second && third === 'answer' && method === 'POST') {
+        const ask = store.getAsk(second);
+        // A locked question is answered live, with the PIN, never from a device's queue. The PIN
+        // is checked before this point (see lockedAnswer); `verified` says that it was, for this
+        // very answer. Without it the store refuses. An answer to a question that is not locked
+        // is never marked verified, whatever was sent with it.
+        if (ask.protected && replay) throw new HttpError(400, 'A locked question needs a connection to answer.');
+        const answered = store.answerAsk(second, { option: body.option, text: body.text, standing: body.standing === true }, { verified: verified && ask.protected });
+        return [200, { ask: store.forOwner(answered), task: store.getTask(answered.task_id, { withActivity: true }) }];
+      }
+      if (second && third === 'retract' && method === 'POST') {
+        const { ask } = store.retractAnswer(second);
+        return [200, { ask: store.forOwner(ask), task: store.getTask(ask.task_id, { withActivity: true }) }];
+      }
+    }
     if (first === 'tasks' && !second) {
       if (method === 'GET') {
         const filter = Object.fromEntries(query);
@@ -407,13 +473,13 @@ export function createApp(options = {}) {
       return store.transaction(() => {
         const url = new URL(String(op.path ?? ''), 'http://local');
         const segments = url.pathname.split('/').filter(Boolean).map((segment) => store.resolveRef(segment));
-        if (segments[0] === 'sync' || segments[0] === 'push' || segments[0] === 'events') throw new HttpError(404, 'Not found.');
+        if (segments[0] === 'sync' || segments[0] === 'push' || segments[0] === 'events' || segments[0] === 'lock') throw new HttpError(404, 'Not found.');
         // Deleting a task is never kept on a device for later: a delete made before the task
         // changed elsewhere must not be applied to it now.
         if (replay && method === 'DELETE' && segments[0] === 'tasks' && segments.length === 2) {
           throw new HttpError(400, 'Deleting a task needs a connection.');
         }
-        const request = { method, segments, query: url.searchParams, body: resolveRefs(store, op.body ?? {}), actor, store, isDemo, base: replay && op.base ? resolveRefs(store, op.base) : null };
+        const request = { method, segments, query: url.searchParams, body: resolveRefs(store, op.body ?? {}), actor, store, isDemo, replay, base: replay && op.base ? resolveRefs(store, op.base) : null };
         const [status, payload] = replay ? store.withTime(op.at, () => route(request)) : route(request);
         // A task added offline was known to the device by a stand-in name: remember what it became.
         if (segments[0] === 'tasks' && segments.length === 1 && payload.task) store.recordRef(`tmp-${id}`, payload.task.id);
@@ -425,11 +491,33 @@ export function createApp(options = {}) {
     } catch (error) {
       // Refused for good (a rule says no, or the task is gone): record that, so it is not tried again.
       if (!(error instanceof TodoError) && !(error instanceof HttpError && error.status < 500)) throw error;
-      const status = error instanceof HttpError ? error.status : error.code === 'not_found' ? 404 : 400;
+      const status = error instanceof HttpError ? error.status : refusal(error);
       const summary = opSummary(op, status, { error: error.message });
       store.recordOp(id, summary);
       return summary;
     }
+  }
+
+  /**
+   * The PIN, set or changed. This and an answer to a locked question are the only requests that
+   * carry a PIN. Both are handled on their own, outside the machinery for changes a device made
+   * offline: a PIN is never queued, never replayed, never recorded with a change's id, and a
+   * wrong try is counted even though the request it came with is refused.
+   */
+  function setPin(res, store, body) {
+    const proof = proofs.get(store);
+    const result = proof.setPin({ pin: body.pin, current: body.current });
+    if (!result.ok) return sendJson(res, result.code === 'invalid' ? 400 : 403, { error: result.message, lock: lockOf(store) });
+    return sendJson(res, 200, { changed: result.changed, lock: lockOf(store) });
+  }
+
+  /** An answer to a locked question: the PIN that came with it is checked, for this answer only. */
+  function lockedAnswer(res, store, isDemo, { segments, url, body, actor }) {
+    const checked = proofs.get(store).check({ pin: body.pin });
+    if (!checked.ok) return sendJson(res, 403, { error: checked.message, lock: lockOf(store) });
+    const { pin, ...answer } = body;
+    const [status, payload] = route({ method: 'POST', segments, query: url.searchParams, body: answer, actor, store, isDemo, verified: true });
+    return sendJson(res, status, { ...payload, lock: lockOf(store) });
   }
 
   async function api(req, res, store, isDemo, path, url) {
@@ -458,6 +546,16 @@ export function createApp(options = {}) {
       });
       return sendJson(res, 200, { results, state: stateOf(store, isDemo) });
     }
+    if (first === 'lock') {
+      if (second === 'pin' && !third && method === 'POST') return setPin(res, store, body);
+      throw new HttpError(404, 'Not found.');
+    }
+    // An open locked question takes its PIN here. One already answered or withdrawn goes the
+    // ordinary way and is refused there, with nothing compared and nothing counted.
+    if (first === 'asks' && second && third === 'answer' && method === 'POST') {
+      const ask = store.getAsk(second);
+      if (ask.protected && ask.status === 'open') return lockedAnswer(res, store, isDemo, { segments, url, body, actor });
+    }
     // A change sent on its own carries the device's id for it, so that if the answer is lost
     // and the device sends it again later with the rest, it is not applied twice.
     const opId = req.headers['x-op-id'];
@@ -479,8 +577,11 @@ export function createApp(options = {}) {
     const actor = agentName(url.searchParams.get('agent') ?? req.headers['x-agent']);
     const body = await readJson(req);
     // Stateless: a fresh server and transport per request, nothing kept between calls.
+    // A script adds ?structured=1 to get each reply as JSON as well as text.
+    const structured = /^(1|true|yes)$/i.test(String(url.searchParams.get('structured') ?? req.headers['x-todo-structured'] ?? ''));
     const server = buildMcpServer(store, actor, {
       categories: mcpOptions.categories,
+      structured,
       onCall: mcpOptions.log ? (call) => mcpOptions.log({ at: new Date().toISOString(), actor, tool: call.tool, ok: call.ok, args: summarise(call.args) }) : undefined,
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -563,7 +664,7 @@ export function createApp(options = {}) {
 
   const fail = (res, error) => {
     if (res.headersSent) return res.end();
-    if (error instanceof TodoError) return sendJson(res, error.code === 'not_found' ? 404 : 400, { error: error.message });
+    if (error instanceof TodoError) return sendJson(res, refusal(error), { error: error.message });
     if (error instanceof HttpError) return sendJson(res, error.status, { error: error.message });
     console.error(error);
     return sendJson(res, 500, { error: 'Something went wrong on the server.' });
@@ -616,7 +717,7 @@ export function createApp(options = {}) {
   const server = createServer((req, res) => {
     handle(req, res).catch((error) => {
       if (res.headersSent) return res.end();
-      if (error instanceof TodoError) return sendJson(res, error.code === 'not_found' ? 404 : 400, { error: error.message });
+      if (error instanceof TodoError) return sendJson(res, refusal(error), { error: error.message });
       if (error instanceof HttpError) return sendJson(res, error.status, { error: error.message });
       console.error(error);
       return sendJson(res, 500, { error: 'Something went wrong on the server.' });
@@ -632,6 +733,7 @@ export function createApp(options = {}) {
     pusher,
     notifier,
     readyNotifier,
+    askNotifier,
     runTimerCheck,
     close() {
       clearInterval(heartbeat);

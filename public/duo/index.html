@@ -21,12 +21,15 @@
   <header class="top">
     <div class="top-row">
       <h1 id="date">Duo</h1>
+      <div class="seg seg-who" id="who" role="group" aria-label="Whose tasks"></div>
       <div class="seg" id="filter" role="group" aria-label="Category"></div>
       <button type="button" class="icon-btn" id="more" aria-label="More">⋯</button>
     </div>
     <div class="tabs-row"><nav class="tabs" id="tabs" aria-label="Views"></nav></div>
   </header>
   <div class="shell">
+    <div class="seg seg-who" id="who-line" role="group" aria-label="Whose tasks"></div>
+    <div id="needs"></div>
     <aside id="pane" aria-label="Next task"></aside>
     <main id="view" aria-live="polite"></main>
   </div>

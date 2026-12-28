@@ -1,6 +1,6 @@
 // Ledger: the whole list on one dense page, built for a keyboard on the laptop and for
 // scanning on the phone. One command line both adds tasks and searches them.
-import { state, subscribe, load, connect, setFilter, groups, inbox, parked, unfinished, counts, actions, URGENCIES, URGENCY_LABEL, esc, dueInfo, shortDate, categoryById } from '../shared/core.js';
+import { state, subscribe, load, connect, setFilter, groups, inbox, parked, unfinished, counts, actions, askFor, URGENCIES, URGENCY_LABEL, esc, dueInfo, shortDate, categoryById } from '../shared/core.js';
 import { bindTaskActions, enableDrag, dropOnGroup, completeWithUndo, openSheet, quickAdd, appMenu, mountBanner, filterSwitch, showError } from '../shared/ui.js';
 
 const view = document.querySelector('#view');
@@ -22,6 +22,7 @@ function row(task) {
   const due = dueInfo(task);
   const letter = task.status === 'open' ? URGENCY_LABEL[task.effective_urgency][0] : task.status === 'waiting' ? 'W' : '?';
   const side = [];
+  if (askFor(task.id)?.status === 'open') side.push('<span class="c-ask">needs you</span>');
   if (task.status === 'waiting') side.push(`<span class="c-wait">on ${esc(task.waiting_on || 'someone')}</span>`);
   if (task.deferred) side.push(`<span class="c-defer">from ${esc(shortDate(task.not_before))}</span>`);
   if (unfinished(task).length) side.push(`<span class="c-wait">after ${esc(unfinished(task).map((b) => b.ref).join(', '))}</span>`);

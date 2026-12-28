@@ -188,6 +188,37 @@ h1 { font: var(--aside-style) 500 19px/1.2 var(--font-heading); letter-spacing: 
 .after h3 { margin: 6px 4px 8px; font: var(--aside-style) 500 18px/1.2 var(--font-heading); color: var(--muted); }
 .more-link { margin: 10px 4px 0; min-height: 44px; color: var(--accent); font-weight: 650; font-size: 15px; }
 
+/* ---- whose tasks: Mine / Agents / All ---- */
+/* Beside the category switch where the top row has room; on a line of its own above the list on a phone. */
+#who { display: none; }
+#who-line { display: flex; max-width: 760px; margin: 0 auto; padding: 8px 12px 0; border-bottom: 0; }
+#who-line:empty { display: none; }
+.seg-who button { display: inline-flex; align-items: center; gap: 6px; }
+.seg.seg-who button.is-on { border-bottom-color: var(--accent); }
+#who-line button { min-height: 36px; font-size: 14px; }
+@media (min-width: 761px) {
+  #who { display: inline-flex; flex: none; }
+  #who-line { display: none; }
+}
+
+/* ---- Needs you: questions from agents, above the list ---- */
+#needs { max-width: 760px; margin: 0 auto; padding: 14px 12px 0; view-transition-name: needs; view-transition-class: card; }
+#needs:empty { display: none; }
+.needs { display: flex; flex-direction: column; gap: 12px; }
+.needs-head { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 4px; text-align: left; }
+.needs-name { font: var(--group-weight) 21px/1.2 var(--font-heading); }
+.needs-count { min-width: 22px; height: 22px; padding: 0 7px; border-radius: 11px; display: inline-grid; place-items: center; background: var(--accent); color: var(--accent-text); font-size: 13px; font-weight: 700; }
+.needs-hint { flex: 1; min-width: 0; font-size: 14px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.needs.is-collapsed .chev { transform: none; }
+.needs-group > h3 { display: flex; align-items: center; gap: 8px; margin: 0 4px 8px; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.needs-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.needs-card { display: flex; min-width: 0; }
+.needs-card > .ask { flex: 1; box-shadow: 0 2px 0 rgb(var(--shadow-rgb) / 0.04); }
+.needs-else { margin: 0 4px; font-size: 14px; color: var(--muted); }
+.needs-else .link { font-size: inherit; }
+.needs-slim .needs-else { padding: 4px 0; }
+.eyebrow .m-ask { letter-spacing: 0.04em; }
+
 /* ---- add bar ---- */
 .add-row { box-shadow: 0 6px 24px rgb(var(--shadow-rgb) / 0.14); }
 .add-btn { color: var(--accent-text); box-shadow: 0 4px 12px rgb(var(--shadow-rgb) / 0.3); }
@@ -334,6 +365,8 @@ body.has-notice { padding-bottom: calc(160px + env(safe-area-inset-bottom)); }
   #view { grid-column: 2; max-width: none; margin: 0; padding: 0; }
   .shell:not(.has-pane) #view { grid-column: 1; }
   .shell.has-pane #pane { display: block; grid-column: 1; position: sticky; top: 124px; }
+  #needs { grid-column: 1 / -1; max-width: none; margin: 0; padding: 0 0 20px; }
+  .needs-cards { grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); align-items: start; }
   .hero { padding: 38px 36px 28px; }
 }
 

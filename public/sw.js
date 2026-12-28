@@ -101,7 +101,7 @@ function optionsFor(data) {
     actions: data.actions || [],
     icon: '/icon-192.png',
     badge: '/badge.png',
-    data: { url: data.url || '/', kind: data.kind || '', taskId: data.taskId || null, startedAt: data.startedAt || 0, title: data.title || 'Duo', body: data.body || '', actions: data.actions || [] },
+    data: { url: data.url || '/', kind: data.kind || '', taskId: data.taskId || null, startedAt: data.startedAt || 0, title: data.title || 'Duo', body: data.body || '', actions: data.actions || [], askId: data.askId || null, option: data.option || '' },
   };
 }
 
@@ -201,6 +201,37 @@ self.addEventListener('notificationclick', (event) => {
         } catch {
           // Not even that worked. Keep the timer notification and say why.
           await self.registration.showNotification('Could not reach your list', { body: 'Check your connection and try again. The timer is still running.', tag: 'timer-error', icon: '/icon-192.png', badge: '/badge.png', data: { url: info.url || '/' } });
+        }
+      })(),
+    );
+    return;
+  }
+
+  // Approve on a question an agent asked: answered straight from the notification. Only a
+  // question that is not locked ever carries this button. In the app the answer can still be
+  // taken back for a few seconds, as with any answer.
+  if (event.action === 'approve' && info.askId && info.option) {
+    const change = { method: 'POST', path: `/asks/${info.askId}/answer`, body: { option: info.option }, local: { ask_id: info.askId, label: `Answering “${info.title || 'a question'}”` } };
+    const say = (title, body) => self.registration.showNotification(title, { body, tag: 'asks', icon: '/icon-192.png', badge: '/badge.png', data: { url: info.url || '/' } });
+    event.waitUntil(
+      (async () => {
+        let response = null;
+        try {
+          response = await fetch(`/api${change.path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(change.body) });
+        } catch { /* no connection: keep it on the phone instead */ }
+        note.close();
+        if (response && response.ok) return;
+        if (response) {
+          // The list said no: it was answered already, or the agent withdrew the question.
+          const reason = await response.json().then((data) => data.error).catch(() => '');
+          await say('Not answered', reason || 'That question can no longer be answered. Open the app to see why.');
+          return;
+        }
+        try {
+          await keepForLater(change);
+          await say('Answer saved on this phone', 'It is sent the next time you open the app with a connection.');
+        } catch {
+          await say('Could not reach your list', 'Your answer was not sent. Open the app to answer when you are back online.');
         }
       })(),
     );

@@ -111,18 +111,33 @@ export function describeAgentActivity(actor, events) {
  */
 export function createActivityNotifier({ pusher, quietMs = 45_000, maxWaitMs = 180_000 }) {
   const pending = new Map(); // actor -> { events, timer, first }
+  const covered = new Map(); // "actor / task id" -> until when a question's own notice speaks for that task
+
+  const isCovered = (actor, taskId) => (covered.get(`${actor}\n${taskId}`) ?? 0) > Date.now();
 
   async function flush(actor) {
     const batch = pending.get(actor);
     if (!batch) return null;
     clearTimeout(batch.timer);
     pending.delete(actor);
-    return pusher.notify(describeAgentActivity(actor, batch.events), (prefs) => prefs.agents);
+    const events = batch.events.filter((event) => !isCovered(actor, event.task.id));
+    for (const [key, until] of covered) if (until <= Date.now()) covered.delete(key);
+    if (!events.length) return null;
+    return pusher.notify(describeAgentActivity(actor, events), (prefs) => prefs.agents);
   }
 
   return {
+    /**
+     * An agent has just put a question to you on this task. That has a notice of its own (see
+     * createAskNotifier), so what the same agent did to the same task around then, adding it
+     * or commenting on it, is not announced a second time.
+     */
+    cover(actor, taskId) {
+      covered.set(`${actor}\n${taskId}`, Date.now() + maxWaitMs);
+    },
     record(event) {
       if (event.actor === 'you') return; // your own changes are not news to you
+      if (isCovered(event.actor, event.task.id)) return;
       const batch = pending.get(event.actor) ?? { events: [], first: Date.now(), timer: null };
       batch.events.push(event);
       clearTimeout(batch.timer);
@@ -145,12 +160,15 @@ export function buildMorningNotification(store) {
   const inbox = store.counts().inbox;
   // Tasks that came off hold since yesterday morning, so none reappears unannounced.
   const ready = store.recentlyReady(24);
-  if (!now.length && !waitingDue.length && !inbox && !ready.length) return null;
+  // Questions agents are waiting on you for.
+  const asks = store.askCounts();
+  if (!now.length && !waitingDue.length && !inbox && !ready.length && !asks.total) return null;
   const perCategory = store.categories()
     .map((category) => [category.name, now.filter((task) => task.category_id === category.id).length])
     .filter(([, n]) => n > 0)
     .map(([name, n]) => `${n} ${name}`);
   const lines = [];
+  if (asks.total) lines.push(`${needYou(asks.total)}: ${[asks.choice ? `${asks.choice} to decide` : '', asks.approve ? `${asks.approve} ready for your OK` : ''].filter(Boolean).join(', ')}`);
   if (now.length) lines.push(now.slice(0, 4).map((task) => task.title).join(' · ') + (now.length > 4 ? ` · and ${now.length - 4} more` : ''));
   const extras = [];
   if (waitingDue.length) extras.push(`${plural(waitingDue.length, 'waiting item')} due`);
@@ -162,6 +180,73 @@ export function buildMorningNotification(store) {
     body: lines.join('\n'),
     url: '/',
     tag: 'morning',
+  };
+}
+
+// ---- questions agents put to you ----
+
+const needYou = (n) => (n === 1 ? '1 thing needs you' : `${n} things need you`);
+
+/**
+ * What to say about new questions: `items` are { ask, task } for the questions still open.
+ * One becomes a notification about that question; several become a single count. A question
+ * you can approve with one tap, and that is not locked, carries an Approve button.
+ */
+export function describeAsks(items, totalOpen = items.length) {
+  if (!items.length) return null;
+  if (items.length === 1) {
+    const [{ ask, task }] = items;
+    const [first] = ask.options;
+    const button = ask.kind === 'approve' && !ask.protected;
+    const detail = ask.detail ? `\n${ask.detail.length > 160 ? `${ask.detail.slice(0, 157)}…` : ask.detail}` : '';
+    return {
+      kind: 'ask',
+      title: clip(ask.question),
+      body: `${ask.kind === 'approve' ? 'Ready for your OK' : 'Your decision'} on ${quote(task.title)}${ask.protected ? ' · locked, open the app to answer' : ''}${detail}`,
+      url: `/#${task.ref}`,
+      tag: 'asks',
+      askId: ask.id,
+      option: button ? first.id : '',
+      actions: button ? [{ action: 'approve', title: first.label.length > 24 ? `${first.label.slice(0, 23)}…` : first.label }] : [],
+    };
+  }
+  const decide = items.filter(({ ask }) => ask.kind === 'choice').length;
+  const approve = items.length - decide;
+  const lines = [[decide ? `${decide} to decide` : '', approve ? `${approve} ready for your OK` : ''].filter(Boolean).join(' · ')];
+  lines.push(...items.slice(0, 3).map(({ ask }) => clip(ask.question)));
+  if (items.length > 3) lines.push(`and ${items.length - 3} more`);
+  if (totalOpen > items.length) lines.push(`${totalOpen} waiting for you in all.`);
+  return { kind: 'asks', title: needYou(items.length), body: lines.join('\n'), url: '/', tag: 'asks' };
+}
+
+/**
+ * Gathers new questions for a moment, so an agent that asks ten things in a row sends one
+ * notification ("10 things need you"), never ten. A question answered or withdrawn before
+ * the notification goes out is left off it.
+ */
+export function createAskNotifier({ pusher, store, quietMs = 6000, maxWaitMs = 30_000 }) {
+  let ids = [];
+  let first = 0;
+  let timer = null;
+  async function flush() {
+    clearTimeout(timer);
+    timer = null;
+    const batch = ids;
+    ids = [];
+    const open = new Map(store.ownerAsks().filter((ask) => ask.status === 'open').map((ask) => [ask.id, ask]));
+    const items = batch.filter((id) => open.has(id)).map((id) => ({ ask: open.get(id), task: store.getTask(open.get(id).task_id) }));
+    const payload = describeAsks(items, open.size);
+    return payload ? pusher.notify(payload, (prefs) => prefs.asks !== false) : null;
+  }
+  return {
+    record(event) {
+      if (!ids.length) first = Date.now();
+      if (!ids.includes(event.ask.id)) ids.push(event.ask.id);
+      clearTimeout(timer);
+      timer = setTimeout(() => flush().catch(() => {}), Math.max(0, Math.min(quietMs, first + maxWaitMs - Date.now())));
+      timer.unref?.();
+    },
+    flush,
   };
 }
 

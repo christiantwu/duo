@@ -45,10 +45,10 @@ test('the server key pair is created once and kept private', () => {
 
 test('devices are remembered with their choices, updated in place and forgotten on request', () => {
   const store = new Store(':memory:', { now: () => NOW });
-  assert.deepEqual(store.savePushSubscription(phone()).prefs, { morning: true, agents: true, timer: true, ready: true });
+  assert.deepEqual(store.savePushSubscription(phone()).prefs, { morning: true, agents: true, timer: true, ready: true, asks: true });
   store.savePushSubscription({ ...phone(), prefs: { morning: false } });
   assert.equal(store.pushSubscriptions().length, 1);
-  assert.deepEqual(store.getPushSubscription(phone().endpoint).prefs, { morning: false, agents: true, timer: true, ready: true });
+  assert.deepEqual(store.getPushSubscription(phone().endpoint).prefs, { morning: false, agents: true, timer: true, ready: true, asks: true });
   assert.equal(store.removePushSubscription(phone().endpoint), true);
   assert.equal(store.pushSubscriptions().length, 0);
 });
@@ -153,10 +153,10 @@ test('over HTTP: a device subscribes, sets its choices, gets a test and an agent
     const subscription = { endpoint: phone(1).endpoint, keys: { p256dh: 'p', auth: 'a' } };
     assert.equal((await post('/api/push/subscribe', { subscription: { endpoint: 'https://127.0.0.1/x', keys: subscription.keys } })).status, 400);
     assert.equal((await post('/api/push/subscribe', { subscription: { endpoint: subscription.endpoint } })).status, 400);
-    assert.deepEqual((await post('/api/push/subscribe', { subscription })).body, { subscribed: true, prefs: { morning: true, agents: true, timer: true, ready: true } });
+    assert.deepEqual((await post('/api/push/subscribe', { subscription })).body, { subscribed: true, prefs: { morning: true, agents: true, timer: true, ready: true, asks: true } });
     assert.equal(app.real.pushSubscriptions()[0].label, 'Chrome on Android');
-    assert.deepEqual((await post('/api/push/subscribe', { subscription, prefs: { morning: false, agents: true } })).body.prefs, { morning: false, agents: true, timer: true, ready: true });
-    assert.deepEqual((await post('/api/push/lookup', { endpoint: subscription.endpoint })).body, { subscribed: true, prefs: { morning: false, agents: true, timer: true, ready: true } });
+    assert.deepEqual((await post('/api/push/subscribe', { subscription, prefs: { morning: false, agents: true } })).body.prefs, { morning: false, agents: true, timer: true, ready: true, asks: true });
+    assert.deepEqual((await post('/api/push/lookup', { endpoint: subscription.endpoint })).body, { subscribed: true, prefs: { morning: false, agents: true, timer: true, ready: true, asks: true } });
     assert.deepEqual((await post('/api/push/lookup', { endpoint: phone(9).endpoint })).body, { subscribed: false, prefs: null });
 
     assert.equal((await post('/api/push/test', { endpoint: subscription.endpoint })).status, 200);
@@ -417,4 +417,50 @@ test('on the phone: a stopped timer clears itself, and a late "stopped" never wi
   assert.equal(worker.liveNotes().length, 1);
   assert.deepEqual([kept.title, kept.requireInteraction, kept.data.taskId, kept.data.kind], ['Second task', true, 2, 'timer-running']);
   assert.deepEqual(kept.actions.map((a) => a.action), ['stop']);
+});
+
+// ---- a question from an agent, answered from the notification ----
+
+const ASK_NOTE = { kind: 'ask', title: 'Order the gloves?', body: 'Ready for your OK on “Order gloves”', url: '/#T-4', tag: 'asks', askId: 7, option: 'approve', actions: [{ action: 'approve', title: 'Approve' }] };
+
+test('on the phone: Approve on a question answers it without opening the app; a tap on the rest opens the task', async () => {
+  const worker = loadWorker();
+  await worker.push(ASK_NOTE);
+  const [note] = worker.liveNotes();
+  assert.deepEqual([note.title, note.tag, note.actions.map((a) => a.title)], ['Order the gloves?', 'asks', ['Approve']]);
+  await worker.run('notificationclick', { action: 'approve', notification: note });
+  assert.deepEqual(worker.requests, [{ path: '/api/asks/7/answer', method: 'POST', body: { option: 'approve' } }]);
+  assert.equal(worker.liveNotes().length, 0, 'cleared once the server has the answer');
+  assert.equal(worker.opened.length, 0);
+
+  await worker.push(ASK_NOTE);
+  await worker.run('notificationclick', { action: '', notification: worker.liveNotes()[0] });
+  assert.deepEqual(worker.opened, ['https://todo.example.ts.net:8790/#T-4']);
+  assert.equal(worker.requests.length, 1, 'opening it answers nothing');
+
+  // Several questions at once come as a count with no button: it only opens the app.
+  await worker.push({ kind: 'asks', title: '6 things need you', body: '2 to decide · 4 ready for your OK', url: '/', tag: 'asks' });
+  assert.equal(worker.liveNotes()[0].actions.length, 0);
+  await worker.run('notificationclick', { action: 'approve', notification: worker.liveNotes()[0] });
+  assert.equal(worker.requests.length, 1, 'a count can never be approved');
+});
+
+test('on the phone: an Approve the list refuses says why, and one made with no connection is kept to send later', async () => {
+  const refused = loadWorker({ fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ error: 'That question was withdrawn by claude: no longer needed' }) }) });
+  await refused.push(ASK_NOTE);
+  await refused.run('notificationclick', { action: 'approve', notification: refused.liveNotes()[0] });
+  assert.deepEqual(refused.liveNotes().map((n) => [n.title, n.body]), [['Not answered', 'That question was withdrawn by claude: no longer needed']]);
+  assert.equal(refused.kept.length, 0, 'a refusal is final, not something to try again later');
+
+  const offline = loadWorker({ storage: true, fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
+  await offline.push(ASK_NOTE);
+  await offline.run('notificationclick', { action: 'approve', notification: offline.liveNotes()[0] });
+  assert.deepEqual(offline.liveNotes().map((n) => n.title), ['Answer saved on this phone']);
+  assert.deepEqual(JSON.parse(JSON.stringify(offline.kept.map((op) => [op.method, op.path, op.body, op.local.ask_id]))), [['POST', '/asks/7/answer', { option: 'approve' }, 7]]);
+  assert.match(offline.kept[0].id, /^[\w-]{8,64}$/);
+
+  const nowhere = loadWorker({ fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
+  await nowhere.push(ASK_NOTE);
+  await nowhere.run('notificationclick', { action: 'approve', notification: nowhere.liveNotes()[0] });
+  assert.deepEqual(nowhere.liveNotes().map((n) => n.title), ['Could not reach your list']);
 });

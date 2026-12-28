@@ -1,16 +1,22 @@
 // Duo: Daylight and Focus in one design. Phone: a Focus tab leads with the single next task and a
 // List tab shows the four urgency groups. Laptop: the next-task card stays on the left and the
 // tabs change only the right-hand side, so nothing jumps around.
-import { state, subscribe, load, connect, setFilter, visible, groups, inbox, waiting, blocked, counts, upNext, actions, URGENCIES, URGENCY_LABEL, esc, addDays, categoryById, dueInfo, fmtDuration, tickTimers, splitChain, freesCount, nowReason } from '../shared/core.js';
+import { state, subscribe, load, connect, setFilter, visible, groups, inbox, waiting, blocked, counts, upNext, actions, URGENCIES, URGENCY_LABEL, esc, addDays, categoryById, dueInfo, fmtDuration, tickTimers, splitChain, freesCount, nowReason, needsYou, askFor, setWho, inWho, whoCounts } from '../shared/core.js';
 import { openTimeSummary } from './time.js';
 import { THEMES, currentTheme, openThemePicker } from './theme.js';
 import { openNotifications, registerWorker } from './notify.js';
-import { bindTaskActions, enableDrag, dropOnGroup, completeWithUndo, openSheet, quickAdd, menu, toast, appMenu, mountBanner, meta, showError, releaseNote } from '../shared/ui.js';
+import { bindTaskActions, enableDrag, dropOnGroup, completeWithUndo, openSheet, quickAdd, menu, toast, appMenu, mountBanner, meta, showError, releaseNote, openPin } from '../shared/ui.js';
+import { askCard, bindAsks, restoreAskDrafts, writingAnswer, ASK_GROUPS } from '../shared/asks.js';
 import { transition } from './motion.js';
 
 const regions = {
+  // Whose tasks show. One switch, drawn in two places: beside the category switch where the top
+  // row has room for it, and on a line of its own above the list on a phone. CSS shows one.
+  who: document.querySelector('#who'),
+  whoLine: document.querySelector('#who-line'),
   filter: document.querySelector('#filter'),
   tabs: document.querySelector('#tabs'),
+  needs: document.querySelector('#needs'),
   pane: document.querySelector('#pane'),
   view: document.querySelector('#view'),
   notice: document.querySelector('#notice'),
@@ -25,7 +31,11 @@ const narrow = matchMedia('(max-width: 560px)');
 
 // The tab is remembered between visits, so the app opens the way you last used it.
 let tab = localStorage.getItem('duo.tab') || 'focus';
+// Your own tasks unless you chose otherwise: what agents are handling stays out of your way, one
+// tap off. Anything they need from you is under "Needs you" whichever is showing.
+setWho(localStorage.getItem('duo.who') || 'mine');
 let collapsed = new Set(JSON.parse(localStorage.getItem('duo.collapsed') || '["someday"]'));
+let needsClosed = localStorage.getItem('duo.needs') === 'closed'; // "Needs you" folded down to its heading
 let skipped = new Set(); // "skip for now": passed over until the page is reloaded
 let closed = null; // done tasks; kept between visits to the tab so it never flashes "Loading"
 const scrollByTab = {};
@@ -41,7 +51,7 @@ function pool() {
   const real = visible();
   if (!lingering.size) return real;
   const have = new Set(real.map((t) => t.id));
-  const extra = [...lingering.values()].map((entry) => entry.task).filter((t) => !have.has(t.id) && (state.filter === 'all' || t.category_id === state.filter));
+  const extra = [...lingering.values()].map((entry) => entry.task).filter((t) => !have.has(t.id) && (state.filter === 'all' || t.category_id === state.filter) && inWho(t));
   return extra.length ? [...real, ...extra] : real;
 }
 
@@ -89,8 +99,19 @@ function groupsView() {
   }).join('');
 }
 
-const blank = '<div class="blank"><h2>Nothing on the list</h2><p>Add your first task below and choose where it goes.</p></div>';
-const isEmpty = () => { const c = counts(pool()); return !c.open && !c.inbox && !c.waiting && !c.blocked; };
+// What an empty list says depends on whose tasks are showing.
+function blank() {
+  const { agents } = whoCounts();
+  if (state.who === 'agents') return '<div class="blank"><h2>Nothing with agents</h2><p>Tasks you hand to an agent show here. Add one below, or open a task and set its owner to Agent.</p></div>';
+  if (state.who === 'mine' && agents) return `<div class="blank"><h2>Nothing of yours on the list</h2><p>${agents === 1 ? 'One task is' : `${agents} tasks are`} with agents. Add a task of your own below.</p></div>`;
+  return '<div class="blank"><h2>Nothing on the list</h2><p>Add your first task below and choose where it goes.</p></div>';
+}
+const isEmpty = () => {
+  // The agents' side is empty when agents have nothing, whatever is waiting in the Inbox to be sorted.
+  if (state.who === 'agents' && !whoCounts().agents && !lingering.size) return true;
+  const c = counts(pool());
+  return !c.open && !c.inbox && !c.waiting && !c.blocked;
+};
 
 // Tasks to focus on, in the order agents would take them. Skipped ones go to the back.
 function queue() {
@@ -132,7 +153,7 @@ function hero() {
     rest,
     html: `
       <section class="hero" data-task="${task.id}" data-drop="lead" style="--u: var(--u-${task.effective_urgency}); view-transition-name: hero; view-transition-class: card">
-        <p class="eyebrow"><span class="eyebrow-u">${URGENCY_LABEL[task.effective_urgency]}</span>${cat ? `<span class="eyebrow-cat"><i class="swatch" style="background:${esc(cat.color)}"></i>${esc(cat.name)}</span>` : ''}${task.owner === 'agent' ? '<span class="m-agent">Agent</span>' : ''}</p>
+        <p class="eyebrow"><span class="eyebrow-u">${URGENCY_LABEL[task.effective_urgency]}</span>${cat ? `<span class="eyebrow-cat"><i class="swatch" style="background:${esc(cat.color)}"></i>${esc(cat.name)}</span>` : ''}${task.owner === 'agent' ? '<span class="m-agent">Agent</span>' : ''}${askFor(task.id)?.status === 'open' ? '<span class="m-ask">Needs you</span>' : ''}</p>
         <h2 data-act="open" role="button" tabindex="0">${esc(task.title)}</h2>
         ${due ? `<p class="hero-due due due-${due.tone}">${esc(due.text)}</p>` : ''}
         ${need ? `<p class="hero-due due due-${need.tone}">Needed for <button type="button" class="hero-link" data-open-task="${task.needed_for.id}">${esc(task.needed_for.title)}</button>, ${esc(need.text.replace(/^Due/, 'due'))}</p>` : ''}
@@ -155,7 +176,7 @@ function hero() {
 
 // The Focus tab on a phone: the card, then a short queue.
 function focusView() {
-  if (isEmpty()) return blank;
+  if (isEmpty()) return blank();
   const { html, rest } = hero();
   return `
     ${html}
@@ -189,11 +210,55 @@ function viewHtml(current) {
   if (state.error && !state.loaded) return `<p class="empty">${esc(state.error)}</p>`;
   if (!state.loaded) return '';
   if (current === 'focus') return focusView();
-  if (current === 'list') return isEmpty() ? blank : groupsView();
+  if (current === 'list') return isEmpty() ? blank() : groupsView();
   if (current === 'inbox') return `<p class="view-note">New tasks you chose to sort later wait here until they have a category and an urgency.</p>${simpleView(inbox(pool()), 'Inbox is empty.', { sort: true })}`;
   if (current === 'waiting') return `<p class="view-note">Parked until someone else acts. Open one to resume it.</p>${simpleView(waiting(pool()), 'Nothing is waiting on anyone.')}`;
   if (current === 'blocked') return `<p class="view-note">Waiting for another task. Each one moves to the list by itself when what it waits for is finished.</p>${simpleView(blocked(pool()), 'Nothing is waiting for another task.')}`;
   return doneView();
+}
+
+// ---- Needs you: what agents are waiting on you for ----
+
+// At the top of the Focus and List tabs: first the choices that are yours to make, then the work
+// an agent has ready and will only do with your OK. Each group runs in the order of the list.
+// It folds down to its heading, and it is not there at all when nothing needs you. On a laptop
+// it sits above both columns and stays for every tab, so that nothing moves when you switch.
+const needsShown = (current) => wide.matches || current === 'focus' || current === 'list';
+
+function needsHtml(current) {
+  if (!state.loaded || !needsShown(current)) return '';
+  const { decide, approve, open, elsewhere } = needsYou();
+  const other = elsewhere ? `${elsewhere} more in ${state.categories.length === 2 ? 'your other list' : 'your other lists'}` : '';
+  const showAll = '<button type="button" class="link" data-needs-all>Show all</button>';
+  if (!decide.length && !approve.length) {
+    return elsewhere ? `<section class="needs needs-slim" aria-label="Needs you"><p class="needs-else"><b>Needs you:</b> ${other.replace(' more', '')}. ${showAll}</p></section>` : '';
+  }
+  const count = (items) => items.filter((item) => item.ask.status === 'open').length;
+  const summary = [count(decide) ? `${count(decide)} to decide` : '', count(approve) ? `${count(approve)} ready for your OK` : ''].filter(Boolean).join(' · ') || 'All answered';
+  const group = (kind, items) => (items.length
+    ? `<div class="needs-group" data-needs-group="${kind}">
+        <h3>${ASK_GROUPS[kind]}<span class="group-count">${count(items)}</span></h3>
+        <div class="needs-cards">${items.map(({ ask, task }) => `<div class="needs-card" ${named(`a${ask.id}`, 'card')}>${askCard(ask, { task })}</div>`).join('')}</div>
+      </div>`
+    : '');
+  return `
+    <section class="needs${needsClosed ? ' is-collapsed' : ''}" aria-label="Needs you">
+      <button type="button" class="needs-head" data-needs-toggle aria-expanded="${!needsClosed}">
+        <span class="needs-name">Needs you</span>
+        <span class="needs-count">${open}</span>
+        <span class="needs-hint">${summary}</span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+      ${needsClosed ? '' : `${group('choice', decide)}${group('approve', approve)}${elsewhere ? `<p class="needs-else">And ${other}. ${showAll}</p>` : ''}`}
+    </section>`;
+}
+
+// Which cards are showing and in what state. When this changes, cards come and go, and that is
+// animated; a card whose wording changed ("5m ago") is just redrawn.
+function needsShape(current) {
+  if (!state.loaded || !needsShown(current)) return '';
+  const { decide, approve } = needsYou();
+  return `${needsClosed}|${[...decide, ...approve].map(({ ask }) => `${ask.id}${ask.status}`).join(',')}`;
 }
 
 // The bar above the add box: the running timer, and any timer that stopped itself.
@@ -215,6 +280,15 @@ function filterHtml() {
     .join('');
 }
 
+// Mine / Agents / All. The Agents button says how many tasks agents have, so they are never out of mind.
+function whoHtml() {
+  if (!state.loaded) return '';
+  const { agents } = whoCounts();
+  return [['mine', 'Mine', 0], ['agents', 'Agents', agents], ['all', 'All', 0]]
+    .map(([id, label, count]) => `<button type="button" data-who="${id}" class="${state.who === id ? 'is-on' : ''}" aria-pressed="${state.who === id}">${label}${count ? `<span class="badge">${count}</span>` : ''}</button>`)
+    .join('');
+}
+
 function tabsHtml(current) {
   const c = counts();
   // Blocked appears only while something is blocked, so the bar stays short the rest of the time.
@@ -228,6 +302,7 @@ function tabsHtml(current) {
 // ---- drawing ----
 
 let drawn = {};
+let drawnShape = '';
 
 /**
  * Redraw whatever changed. Regions whose HTML is unchanged are left alone, so a background
@@ -239,17 +314,28 @@ function render({ motion = '', after } = {}) {
     dateLine.textContent = new Date(`${state.today}T12:00:00Z`).toLocaleDateString('en-US', { timeZone: 'UTC', weekday: form, month: form, day: 'numeric' });
   }
   const current = shownTab();
+  const who = whoHtml();
   const next = {
+    who,
+    whoLine: who,
     filter: filterHtml(),
     tabs: tabsHtml(current),
+    // Never redrawn under your fingers while you are writing an answer; it catches up when you
+    // leave the box. Nor while ticked rows are waiting to leave: a card going away would move the
+    // list under the next tick.
+    needs: writingAnswer(regions.needs) || lingering.size ? drawn.needs ?? '' : needsHtml(current),
     pane: wide.matches && state.loaded && !isEmpty() ? hero().html : '',
     view: viewHtml(current),
     notice: noticeHtml(),
   };
   const changed = Object.keys(next).filter((key) => next[key] !== drawn[key]);
   if (!changed.length && document.body.dataset.tab === current) return;
+  const shape = next.needs === drawn.needs ? drawnShape : needsShape(current);
+  const needsMoved = changed.includes('needs') && shape !== drawnShape;
   const apply = () => {
     for (const key of changed) regions[key].innerHTML = next[key];
+    if (changed.includes('needs')) restoreAskDrafts(regions.needs);
+    drawnShape = shape;
     // On a phone the tab bar can be wider than the screen: keep the tab you are on in sight.
     if (changed.includes('tabs')) regions.tabs.querySelector('.is-on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     // The same for the category switch, which scrolls sideways when the row is too narrow for it.
@@ -262,7 +348,7 @@ function render({ motion = '', after } = {}) {
     tickTimers(); // fill in any running clocks straight away
   };
   // Only real movement is animated. A count ticking over in the tab bar just changes.
-  if (changed.includes('view') || changed.includes('pane')) transition(apply, { motion });
+  if (changed.includes('view') || changed.includes('pane') || needsMoved) transition(apply, { motion });
   else apply();
   renderTray();
 }
@@ -319,7 +405,9 @@ function renderTray() {
   if (cats.dataset.html !== html.cats) { cats.innerHTML = html.cats; cats.dataset.html = html.cats; }
   if (groupsNode.dataset.html !== html.groups) { groupsNode.innerHTML = html.groups; groupsNode.dataset.html = html.groups; }
   const steps = splitChain(addInput.value).length;
-  const where = add.group ? `${URGENCY_LABEL[add.group]} in ${category}` : `the Inbox${category ? ` under ${category}` : ''}, to sort later`;
+  const place = add.group ? `${URGENCY_LABEL[add.group]} in ${category}` : `the Inbox${category ? ` under ${category}` : ''}, to sort later`;
+  // Added while the agents' tasks are showing, it is handed to an agent; say so before it is added.
+  const where = state.who === 'agents' ? `${place}, for an agent to do` : place;
   document.querySelector('#add-where').textContent = steps > 1
     ? `Adds ${steps} steps to ${where}. Each waits for the one before, so only the first shows on the list.`
     : `Goes to ${where}. Tip: “First > Second” adds steps that follow one another.`;
@@ -416,6 +504,11 @@ document.addEventListener('click', (event) => {
   // Buttons only: the page body also carries data-tab, for styling.
   const tabButton = event.target.closest('button[data-tab]');
   if (tabButton) return selectTab(tabButton.dataset.tab);
+  const whose = event.target.closest('[data-who]');
+  if (whose) {
+    localStorage.setItem('duo.who', whose.dataset.who);
+    return setWho(whose.dataset.who);
+  }
   const pick = event.target.closest('#filter [data-filter]');
   if (pick) { setFilter(pick.dataset.filter); refreshClosed(); return undefined; }
   if (event.target.closest('#more')) {
@@ -431,6 +524,12 @@ document.addEventListener('click', (event) => {
   }
   const head = event.target.closest('[data-toggle]');
   if (head) return toggle(head.dataset.toggle);
+  if (event.target.closest('[data-needs-toggle]')) {
+    needsClosed = !needsClosed;
+    localStorage.setItem('duo.needs', needsClosed ? 'closed' : 'open');
+    return render();
+  }
+  if (event.target.closest('[data-needs-all]')) return setFilter('all');
   const cat = event.target.closest('[data-add-cat]');
   if (cat) {
     add.category = cat.dataset.addCat;
@@ -523,6 +622,7 @@ const onComplete = (id) => {
   if (lingering.size) lingerTimer = setTimeout(settleTicked, 900);
 };
 bindTaskActions(view, { onComplete });
+bindAsks(regions.needs, { onError: showError, onChange: () => render(), onSetPin: openPin });
 bindTaskActions(regions.pane, { onComplete });
 enableDrag(view, { onDrop: (id, target, zone, place) => (target === 'queue' || target === 'lead' ? dropOnQueue : dropOnGroup)(id, target, zone, place), reorder: true });
 mountBanner();

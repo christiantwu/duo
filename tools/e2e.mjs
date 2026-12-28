@@ -7,7 +7,9 @@ import { createApp } from '../src/server.js';
 const only = process.argv[2];
 // The server's clock can be moved forward, so a check can let hours pass in an instant.
 let clockOffset = 0;
-const app = createApp({ memory: true, now: () => new Date(Date.now() + clockOffset) });
+// An answer to an agent's question can be taken back for this long, then it is passed on.
+const GRACE_SECONDS = 4;
+const app = createApp({ memory: true, now: () => new Date(Date.now() + clockOffset), askGraceSeconds: GRACE_SECONDS });
 const passMinutes = (minutes) => { clockOffset += minutes * 60000; };
 await new Promise((done) => app.server.listen(0, '127.0.0.1', done));
 const origin = `http://127.0.0.1:${app.server.address().port}`;
@@ -18,9 +20,15 @@ const api = async (method, path, body) => {
 const tasks = async (status = 'active') => (await api('GET', `/tasks?status=${status}`)).tasks;
 const task = async (id) => (await api('GET', `/tasks/${id}`)).task;
 const byTitle = async (title, status = 'all') => (await tasks(status)).find((t) => t.title === title);
+// Questions agents have put to the owner, as the app gets them, and one of them by its first words.
+const asks = async () => (await api('GET', '/asks')).asks;
+const askAbout = async (words) => (await asks()).find((ask) => ask.question.startsWith(words));
 
 const browser = await chromium.launch();
 let failures = 0;
+// A wrong PIN is refused by the server on purpose, and the browser notes every refused request
+// in its console. After a check has had one refused, it takes those notes off the list of errors.
+const forgetRefusals = (errors) => { for (let i = errors.length - 1; i >= 0; i -= 1) if (/status of 403/.test(errors[i])) errors.splice(i, 1); };
 
 async function open(design, { phone = false, height } = {}) {
   await api('POST', '/reset');
@@ -28,6 +36,10 @@ async function open(design, { phone = false, height } = {}) {
     viewport: phone ? { width: 412, height: height ?? 880 } : { width: 1280, height: height ?? 900 },
     isMobile: phone, hasTouch: phone, timezoneId: 'America/Los_Angeles',
   });
+  // Duo shows your own tasks unless told otherwise. Most checks are about the whole list (its
+  // order, dragging, what the server keeps), so they look at everyone's tasks; the checks of the
+  // Mine / Agents / All switch open the app the way a first visit does.
+  await context.addInitScript(() => { if (!localStorage.getItem('duo.who')) localStorage.setItem('duo.who', 'all'); });
   const page = await context.newPage();
   const errors = [];
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
@@ -108,7 +120,8 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
   console.log(`\n${design}`);
 
   // ---------- laptop ----------
-  let { page, context, errors } = await open(design, { height: design === 'board' ? 900 : 1700 });
+  // In duo the "Needs you" cards sit above the list, so the page is taller there.
+  let { page, context, errors } = await open(design, { height: design === 'board' ? 900 : design === 'duo' ? 3200 : 1700 });
 
   await check('loads the sample list with no script errors', async () => {
     assert.ok((await page.locator('[data-task]').count()) >= 5);
@@ -444,6 +457,78 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
     assert.equal((await task(id)).status, 'open');
   });
 
+  await check('a question from an agent shows in the task editor, and is answered and taken back there', async () => {
+    await api('POST', '/reset');
+    await page.reload();
+    await page.waitForSelector('[data-task]');
+    await showGroups[design](page);
+    const ask = await askAbout('Which tire quote');
+    const row = page.locator(`[data-drop] [data-task="${ask.task_id}"]`).first();
+    assert.match(await row.textContent(), /needs you/i, 'the task says on the list that it needs you');
+    await row.locator('[data-act="open"]').first().click();
+    await page.waitForSelector('.sheet-wrap.is-in');
+    const card = page.locator(`.sheet [data-ask="${ask.id}"]`);
+    assert.match(await card.textContent(), /Your decision/);
+    assert.match(await card.textContent(), /Which tire quote should I book\?/);
+    assert.match(await card.locator('.ask-option.is-suggested').textContent(), /Main Street Tire.*Suggested/s);
+    assert.equal(await card.locator('[data-ask-option]').count(), 3);
+    await card.locator('[data-ask-option="valley"]').click();
+    await page.waitForSelector(`.sheet [data-ask="${ask.id}"].is-answered [data-ask-undo]`);
+    assert.match(await card.textContent(), /Answered: Valley Tire/);
+    let saved = (await asks()).find((other) => other.id === ask.id);
+    assert.deepEqual([saved.status, saved.answer.option, saved.answer.verified], ['answered', 'valley', false]);
+    assert.equal(app.demo.listAnswers().length, 0, 'no agent sees the answer while it can still be taken back');
+    await card.locator('[data-ask-undo]').click();
+    await page.waitForSelector(`.sheet [data-ask="${ask.id}"]:not(.is-answered) [data-ask-option="valley"]`);
+    saved = (await asks()).find((other) => other.id === ask.id);
+    assert.equal(saved.status, 'open');
+    assert.equal(app.demo.listAnswers().length, 0);
+    // The history says who asked and who answered.
+    await page.waitForSelector('.sheet .activity li:has-text("Took back the answer")');
+    assert.match(await page.locator('.sheet .activity').textContent(), /claude \(laptop\).*Asked you/s);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.sheet-wrap', { state: 'detached' });
+  });
+
+  await check('a locked question in the task editor takes your PIN with the answer: none or a wrong one is refused, the right one is recorded as checked', async () => {
+    await api('POST', '/reset');
+    await page.reload();
+    await page.waitForSelector('[data-task]');
+    await showGroups[design](page);
+    const ask = await askAbout('Send the signed renewal');
+    assert.equal(ask.protected, true);
+    await page.locator(`[data-drop] [data-task="${ask.task_id}"]`).first().locator('[data-act="open"]').first().click();
+    await page.waitForSelector('.sheet-wrap.is-in');
+    const card = page.locator(`.sheet [data-ask="${ask.id}"]`);
+    const pin = card.locator('[data-ask-pin]');
+    assert.match(await card.locator('.ask-pin').textContent(), /Your PIN.*This question is locked: type your PIN, then choose\. On this sample list the PIN is 246810\./s);
+    // No PIN: nothing is sent, and the cursor goes to the box.
+    await card.locator('[data-ask-option="send"]').click();
+    await page.waitForSelector('.toast:has-text("Type your 6-digit PIN, then choose.")');
+    assert.equal(await pin.evaluate((node) => node === document.activeElement), true);
+    assert.deepEqual([(await askAbout('Send the signed renewal')).status, (await api('GET', '/state')).lock.tries_left], ['open', 5]);
+    // A wrong one: refused, counted, and the box is empty again.
+    await pin.fill('135790');
+    await card.locator('[data-ask-option="send"]').click();
+    await page.waitForSelector('.toast:has-text("That PIN is not right. 4 tries left before locked questions pause for 15 minutes.")');
+    await page.waitForSelector(`.sheet [data-ask="${ask.id}"] .ask-pin-tries:has-text("4 tries left")`);
+    forgetRefusals(errors);
+    assert.equal(await pin.inputValue(), '');
+    assert.equal((await askAbout('Send the signed renewal')).status, 'open');
+    // The right one.
+    await pin.fill('246810');
+    await card.locator('[data-ask-option="send"]').click();
+    await page.waitForSelector(`.sheet [data-ask="${ask.id}"].is-answered [data-ask-undo]`);
+    assert.match(await card.textContent(), /Answered: Send it · PIN checked/);
+    const saved = (await asks()).find((other) => other.id === ask.id);
+    assert.deepEqual([saved.status, saved.answer.option, saved.answer.verified], ['answered', 'send', true]);
+    assert.equal((await api('GET', '/state')).lock.tries_left, 5, 'a right PIN clears the count');
+    await page.waitForSelector('.sheet .activity li:has-text("Send it (PIN checked)")');
+    assert.ok(!(await page.locator('.sheet .activity').textContent()).includes('246810'), 'the history never shows the PIN');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.sheet-wrap', { state: 'detached' });
+  });
+
   await check('a change made by an agent appears without reloading', async () => {
     await api('POST', '/tasks', { title: 'Added by an agent just now', category: 'Work', urgency: 'now' });
     await showGroups[design](page);
@@ -451,6 +536,279 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
   });
 
   if (design === 'duo') {
+    const needs = (id) => page.locator(`#needs [data-ask="${id}"]`);
+    const shownAsks = (kind) => page.locator(`#needs [data-needs-group="${kind}"] [data-ask]`).evaluateAll((nodes) => nodes.map((n) => Number(n.dataset.ask)));
+    await check('Needs you: decisions first, then what is ready for your OK, each in the order of the list', async () => {
+      await api('POST', '/reset');
+      await page.reload();
+      await page.waitForSelector('#needs [data-ask]');
+      const all = await asks();
+      const list = await tasks();
+      // The order of the list: Now (with what is due), then Soon, Later and Someday.
+      const rank = { now: 0, soon: 1, later: 2, someday: 3 };
+      for (const kind of ['choice', 'approve']) {
+        const shown = await shownAsks(kind);
+        assert.deepEqual([...shown].sort((a, b) => a - b), all.filter((ask) => ask.kind === kind).map((ask) => ask.id), `every ${kind} question is there`);
+        const groups = shown.map((id) => rank[list.find((t) => t.id === all.find((ask) => ask.id === id).task_id).effective_urgency]);
+        assert.deepEqual(groups, [...groups].sort((a, b) => a - b), `${kind}: Now before Soon before Later`);
+      }
+      assert.deepEqual(await page.locator('#needs .needs-group > h3').evaluateAll((nodes) => nodes.map((n) => n.firstChild.textContent)), ['Your decision', 'Ready for your OK']);
+      assert.equal(await page.locator('#needs .needs-count').textContent(), String(all.length));
+      assert.equal(await page.locator('#needs .needs-hint').textContent(), '2 to decide · 3 ready for your OK');
+      // A card names its task, says who asked, and leads an OK with its first option.
+      const gear = await askAbout('Order 12 safety glasses');
+      assert.match(await needs(gear.id).textContent(), /claude \(laptop\) asked/);
+      assert.match(await needs(gear.id).locator('.ask-task').textContent(), /T-\d+\s*Order safety glasses and gloves for the crew/);
+      assert.equal(await needs(gear.id).locator('.ask-option.is-main').getAttribute('data-ask-option'), 'approve');
+      // The cards are above the list and the card for the next task, never over them.
+      const bottom = (await page.locator('#needs').boundingBox());
+      const view = await page.locator('#view').boundingBox();
+      assert.ok(bottom.y + bottom.height <= view.y + 1, 'the list starts below the cards');
+    });
+    await check('Needs you: one tap answers, Undo takes it back, and a few seconds later the agent can pick the answer up, once', async () => {
+      const ask = await askAbout('Which tire quote');
+      await needs(ask.id).locator('[data-ask-option="main-street"]').click();
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered [data-ask-undo]`);
+      assert.match(await needs(ask.id).textContent(), /Answered: Main Street Tire · \$1,140/);
+      assert.equal(await page.locator('#needs .needs-count').textContent(), '4', 'one fewer waits for you');
+      assert.equal(app.demo.listAnswers().length, 0, 'not passed on while Undo is still offered');
+      await needs(ask.id).locator('[data-ask-undo]').click();
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"]:not(.is-answered)`);
+      assert.equal((await askAbout('Which tire quote')).status, 'open');
+      // Again, and this time let it stand.
+      await needs(ask.id).locator('[data-ask-option="northside"]').click();
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered`);
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"]`, { state: 'detached', timeout: (GRACE_SECONDS + 4) * 1000 });
+      const feed = app.demo.listAnswers();
+      assert.equal(feed.length, 1);
+      assert.deepEqual([feed[0].id, feed[0].answer.option, feed[0].answer.option_label, feed[0].answer.standing, feed[0].task.id], [ask.id, 'northside', 'Northside Auto · $1,290', false, ask.task_id]);
+      assert.equal(app.demo.listAnswers().length, 1, 'still there until the agent says it has it');
+      app.demo.ackAnswer(ask.id, 'e2e agent');
+      app.demo.ackAnswer(ask.id, 'e2e agent');
+      assert.equal(app.demo.listAnswers().length, 0, 'and gone once it has');
+      await page.click('#tabs [data-tab="list"]');
+      await page.waitForFunction((id) => { const row = document.querySelector(`#view [data-task="${id}"]`); return row && !/Needs you/.test(row.textContent); }, ask.task_id);
+      await api('POST', `/asks/${ask.id}/retract`).then((out) => assert.match(out.error, /too late/i));
+    });
+    await check('Needs you: your own words instead of a choice, kept while the list changes under you', async () => {
+      const ask = await askAbout('Which dentist appointment');
+      const box = needs(ask.id).locator('[data-ask-text]');
+      await box.click();
+      await page.keyboard.type('Neither. Ask for a Friday');
+      // An agent changes the list while you are typing: what you typed stays, and so does the cursor.
+      await api('POST', '/tasks', { title: 'Added while you were typing', category: 'Work', urgency: 'later' });
+      await page.waitForSelector('#view [data-task]:has-text("Added while you were typing")');
+      assert.equal(await box.inputValue(), 'Neither. Ask for a Friday');
+      assert.ok(await box.evaluate((node) => node === document.activeElement), 'the text box kept the keyboard');
+      await page.keyboard.type(' morning');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered`);
+      assert.match(await needs(ask.id).textContent(), /Answered: “Neither\. Ask for a Friday morning”/);
+      const saved = (await asks()).find((other) => other.id === ask.id);
+      assert.deepEqual([saved.answer.option, saved.answer.text], [null, 'Neither. Ask for a Friday morning']);
+      // An empty answer is not an answer.
+      const other = await askAbout('Fill in the registration renewal');
+      await needs(other.id).locator('.ask-own button[type="submit"]').click();
+      await page.waitForSelector('.toast:has-text("Pick one of the choices, or write what you want done.")');
+      assert.equal((await askAbout('Fill in the registration renewal')).status, 'open');
+    });
+    await check('Needs you: "Use this answer from now on" travels with the answer, only where the agent offered it', async () => {
+      const ask = await askAbout('Order 12 safety glasses');
+      assert.equal(await needs((await askAbout('Send the signed renewal')).id).locator('[data-ask-standing]').count(), 0);
+      await needs(ask.id).locator('[data-ask-standing]').check();
+      await needs(ask.id).locator('[data-ask-text]').fill('Up to $250 a time');
+      await needs(ask.id).locator('[data-ask-option="approve"]').click();
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered`);
+      assert.match(await needs(ask.id).textContent(), /Answered: Approve · “Up to \$250 a time” · from now on/);
+      const saved = (await asks()).find((other) => other.id === ask.id);
+      assert.deepEqual([saved.answer.option, saved.answer.text, saved.answer.standing], ['approve', 'Up to $250 a time', true]);
+    });
+    await check('Needs you: a locked question is answered with your PIN and a tap; without the PIN the server refuses it', async () => {
+      const ask = await askAbout('Send the signed renewal');
+      assert.equal(ask.protected, true);
+      const card = needs(ask.id);
+      assert.match(await card.locator('.ask-pin-hint').textContent(), /This question is locked: type your PIN, then choose\. On this sample list the PIN is 246810\./);
+      // Straight to the server, as something other than the app might try it.
+      for (const body of [{ option: 'send', verified: true, proof: 'me' }, { option: 'send', pin: '135790', verified: true }]) {
+        const res = await fetch(`${origin}/demo/api/asks/${ask.id}/answer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        assert.equal(res.status, 403);
+      }
+      assert.equal((await askAbout('Send the signed renewal')).status, 'open');
+      await card.locator('[data-ask-pin]').fill('246810');
+      await card.locator('[data-ask-option="send"]').click();
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered`);
+      assert.match(await needs(ask.id).textContent(), /Answered: Send it · PIN checked/);
+      const saved = (await asks()).find((other) => other.id === ask.id);
+      assert.deepEqual([saved.answer.option, saved.answer.verified], ['send', true]);
+      // The one beside it, which is not locked, was never marked as checked.
+      assert.equal((await asks()).find((other) => other.question.startsWith('Order 12 safety glasses')).answer.verified, false);
+    });
+    await check('Needs you: a new question appears without reloading, a withdrawn one goes, and a finished task takes its question with it', async () => {
+      const target = await byTitle('Compare fuel card programs');
+      const asked = app.demo.askOwner(target.id, { kind: 'approve', question: 'Apply for the fuel card with the lowest fee?', options: [{ id: 'yes', label: 'Apply' }, { id: 'no', label: 'Leave it' }] }, 'e2e agent');
+      await page.waitForSelector(`#needs [data-needs-group="approve"] [data-ask="${asked.id}"]`, { timeout: 4000 });
+      assert.match(await needs(asked.id).textContent(), /e2e agent asked/);
+      app.demo.withdrawAsk(asked.id, 'Found the answer in your notes', 'e2e agent');
+      await page.waitForSelector(`#needs [data-ask="${asked.id}"]`, { state: 'detached', timeout: 4000 });
+      const again = app.demo.askOwner(target.id, { kind: 'choice', question: 'Which fuel card?', options: [{ id: 'a', label: 'The first' }, { id: 'b', label: 'The second' }] }, 'e2e agent');
+      await page.waitForSelector(`#needs [data-needs-group="choice"] [data-ask="${again.id}"]`, { timeout: 4000 });
+      await api('PATCH', `/tasks/${target.id}`, { status: 'done' });
+      await page.waitForSelector(`#needs [data-ask="${again.id}"]`, { state: 'detached', timeout: 4000 });
+    });
+    await check('Needs you: the category switch narrows it and says what is in the other list', async () => {
+      await api('POST', '/reset');
+      await page.reload();
+      await page.waitForSelector('#needs [data-ask]');
+      const all = await asks();
+      const list = await tasks();
+      const personal = all.filter((ask) => list.find((t) => t.id === ask.task_id).category === 'Personal').map((ask) => ask.id);
+      assert.ok(personal.length > 0 && personal.length < all.length, 'the sample list has questions in both lists');
+      await page.click('[data-filter]:has-text("Personal")');
+      await page.waitForFunction((count) => document.querySelectorAll('#needs [data-ask]').length === count, personal.length);
+      assert.deepEqual((await page.locator('#needs [data-ask]').evaluateAll((nodes) => nodes.map((n) => Number(n.dataset.ask)))).sort((a, b) => a - b), personal);
+      assert.match(await page.locator('#needs .needs-else').textContent(), new RegExp(`And ${all.length - personal.length} more in your other list\\.`));
+      await page.click('#needs [data-needs-all]');
+      await page.waitForFunction((count) => document.querySelectorAll('#needs [data-ask]').length === count, all.length);
+      assert.equal(await page.locator('#filter [data-filter="all"].is-on').count(), 1);
+    });
+    await check('Needs you: folds down to its heading, stays folded on the next visit, and is gone when nothing needs you', async () => {
+      await page.click('#needs [data-needs-toggle]');
+      await page.waitForSelector('#needs [data-ask]', { state: 'detached' });
+      assert.equal(await page.locator('#needs .needs-count').textContent(), '5', 'the heading still says how many');
+      await page.reload();
+      await page.waitForSelector('[data-task]');
+      await page.waitForSelector('#needs .needs.is-collapsed');
+      assert.equal(await page.locator('#needs [data-ask]').count(), 0);
+      await page.click('#needs [data-needs-toggle]');
+      await page.waitForSelector('#needs [data-ask]');
+      for (const ask of await asks()) app.demo.withdrawAsk(ask.id, 'No longer needed', 'e2e agent');
+      await page.waitForSelector('#needs .needs', { state: 'detached', timeout: 4000 });
+      assert.equal((await page.locator('#needs').boundingBox()), null, 'it takes no room at all');
+      assert.equal(await page.locator('#view [data-task]:has-text("Needs you")').count(), 0);
+    });
+    // ---- whose tasks: Mine / Agents / All ----
+    {
+      await api('POST', '/reset');
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 3200 }, timezoneId: 'America/Los_Angeles' });
+      const p = await ctx.newPage();
+      const pageErrors = [];
+      p.on('pageerror', (e) => pageErrors.push(String(e)));
+      const byId = (a, b) => a - b;
+      // What the list shows under its open headings (Someday starts folded), and what it should.
+      const shown = async () => (await p.locator('#view [data-drop] [data-task]').evaluateAll((nodes) => nodes.map((n) => Number(n.dataset.task)))).sort(byId);
+      const listed = async (keep) => (await tasks()).filter((t) => t.status === 'open' && !t.held && t.effective_urgency !== 'someday' && keep(t)).map((t) => t.id).sort(byId);
+      const showing = async (keep) => { const want = await listed(keep); await p.waitForFunction((ids) => JSON.stringify([...document.querySelectorAll('#view [data-drop] [data-task]')].map((n) => Number(n.dataset.task)).sort((a, b) => a - b)) === JSON.stringify(ids), want, { timeout: 4000 }).catch(() => {}); assert.deepEqual(await shown(), want); return want; };
+      const mineOnly = (t) => t.owner === 'me';
+      const theirsOnly = (t) => t.owner === 'agent';
+      await check('whose tasks: a first visit shows your own; the agents\' tasks are one tap away, and the choice is remembered', async () => {
+        await p.goto(`${origin}/demo/duo/`);
+        await p.waitForSelector('[data-task]');
+        const theirs = (await tasks()).filter((t) => t.owner === 'agent' && t.status !== 'inbox').map((t) => t.id);
+        assert.ok(theirs.length >= 2, 'the sample list has tasks handed to agents');
+        assert.equal(await p.locator('#who [data-who="mine"].is-on[aria-pressed="true"]').count(), 1);
+        assert.equal(await p.locator('#who-line').isVisible(), false, 'a laptop has the switch in the top row only');
+        const mine = await showing(mineOnly);
+        assert.ok(mine.length > 0 && !mine.some((id) => theirs.includes(id)));
+        assert.ok(!theirs.includes(Number(await p.locator('#pane .hero').getAttribute('data-task'))), 'the next task is one of yours');
+        assert.equal((await p.locator('#who [data-who="agents"] .badge').textContent()).trim(), String(theirs.length), 'the switch says how many agents have');
+        // Whatever agents need from you is still there, including a question on a task of theirs.
+        const tire = await askAbout('Which tire quote');
+        assert.ok(theirs.includes(tire.task_id));
+        assert.equal(await p.locator('#needs [data-ask]').count(), (await asks()).length);
+        assert.equal(await p.locator(`#needs [data-ask="${tire.id}"]`).count(), 1);
+        // The Inbox is yours to sort whoever will do the work, so it does not change.
+        const inboxCount = (await tasks()).filter((t) => t.status === 'inbox').length;
+        assert.equal((await p.locator('#tabs [data-tab="inbox"] .badge').textContent()).trim(), String(inboxCount));
+
+        await p.click('#who [data-who="agents"]');
+        const agents = await showing(theirsOnly);
+        assert.ok(agents.length > 0 && agents.every((id) => theirs.includes(id)));
+        assert.ok(theirs.includes(Number(await p.locator('#pane .hero').getAttribute('data-task'))));
+        assert.equal((await p.locator('#tabs [data-tab="inbox"] .badge').textContent()).trim(), String(inboxCount));
+        await p.reload();
+        await p.waitForSelector('[data-task]');
+        assert.equal(await p.locator('#who [data-who="agents"].is-on').count(), 1, 'remembered on the next visit');
+        await showing(theirsOnly);
+        await p.click('#who [data-who="all"]');
+        const all = await showing(() => true);
+        assert.deepEqual(all, [...mine, ...agents].sort(byId));
+      });
+      await check('whose tasks: one added while the agents\' tasks are showing is theirs, and the add bar says so first', async () => {
+        await p.click('#who [data-who="agents"]');
+        await p.fill('#add-input', 'Price the trailer hitch');
+        await p.click('[data-add-cat="Work"]');
+        await p.click('[data-add-group="soon"]');
+        assert.match(await p.locator('#add-where').textContent(), /^Goes to Soon in Work, for an agent to do\./);
+        await p.keyboard.press('Enter');
+        await p.waitForSelector('#view [data-drop="soon"] [data-task]:has-text("Price the trailer hitch")');
+        const added = await byTitle('Price the trailer hitch');
+        assert.deepEqual([added.owner, added.status, added.urgency], ['agent', 'open', 'soon']);
+        await p.locator('#add-input').blur();
+        await p.click('#who [data-who="mine"]');
+        await p.waitForSelector('#view [data-task]:has-text("Price the trailer hitch")', { state: 'detached' });
+        await p.fill('#add-input', 'Call the hitch shop myself');
+        assert.match(await p.locator('#add-where').textContent(), /^Goes to Soon in Work\./);
+        await p.keyboard.press('Enter');
+        await p.waitForSelector('#view [data-drop="soon"] [data-task]:has-text("Call the hitch shop myself")');
+        assert.equal((await byTitle('Call the hitch shop myself')).owner, 'me');
+        await p.locator('#add-input').blur();
+      });
+      await check('whose tasks: handing a task over in the editor takes it off your list and says where it went', async () => {
+        await p.waitForSelector('.toast', { state: 'detached', timeout: 8000 }).catch(() => {});
+        const mine = await byTitle('Call the hitch shop myself');
+        const badge = Number((await p.locator('#who [data-who="agents"] .badge').textContent()).trim());
+        await p.locator(`#view [data-drop] [data-task="${mine.id}"] [data-act="open"]`).first().click();
+        await p.waitForSelector('.sheet-wrap.is-in');
+        await p.click('.sheet [data-set="owner"][data-value="agent"]');
+        await p.waitForSelector('.toast:has-text("Handed to an agent. It is under Agents now.")');
+        await p.keyboard.press('Escape');
+        await p.waitForSelector('.sheet-wrap', { state: 'detached' });
+        await p.waitForSelector(`#view [data-task="${mine.id}"]`, { state: 'detached' });
+        assert.equal((await task(mine.id)).owner, 'agent');
+        assert.equal(Number((await p.locator('#who [data-who="agents"] .badge').textContent()).trim()), badge + 1);
+        // And back again, from the agents' side.
+        await p.click('#who [data-who="agents"]');
+        await p.locator(`#view [data-drop] [data-task="${mine.id}"] [data-act="open"]`).first().click();
+        await p.waitForSelector('.sheet-wrap.is-in');
+        await p.click('.sheet [data-set="owner"][data-value="me"]');
+        await p.waitForSelector('.toast:has-text("Yours again. It is under Mine now.")');
+        await p.keyboard.press('Escape');
+        await p.waitForSelector(`#view [data-task="${mine.id}"]`, { state: 'detached' });
+        assert.equal((await task(mine.id)).owner, 'me');
+        // Where everything shows, a task that changes hands stays put, so there is nothing to say.
+        await p.click('#who [data-who="all"]');
+        await p.waitForSelector('.toast', { state: 'detached', timeout: 8000 }).catch(() => {});
+        await p.locator(`#view [data-drop] [data-task="${mine.id}"] [data-act="open"]`).first().click();
+        await p.waitForSelector('.sheet-wrap.is-in');
+        await p.click('.sheet [data-set="owner"][data-value="agent"]');
+        await p.waitForSelector('.sheet [data-set="owner"][data-value="agent"].is-on');
+        await p.waitForTimeout(300);
+        assert.equal(await p.locator('.toast').count(), 0);
+        await p.keyboard.press('Escape');
+        await p.waitForSelector('.sheet-wrap', { state: 'detached' });
+        assert.equal(await p.locator(`#view [data-task="${mine.id}"]`).count() > 0, true);
+      });
+      await check('whose tasks: with nothing of that kind the list says so, and moving a task to the top puts it above the ones showing', async () => {
+        // Move the last of yours in Soon to the top while an agent's task, not showing, heads the group.
+        await p.click('#who [data-who="mine"]');
+        const soon = async () => (await tasks()).filter((t) => t.status === 'open' && !t.held && t.effective_urgency === 'soon');
+        const before = (await soon()).filter(mineOnly).map((t) => t.id);
+        await p.waitForSelector(`#view [data-drop="soon"] [data-task="${before.at(-1)}"]`);
+        await p.locator(`#view [data-drop="soon"] [data-task="${before.at(-1)}"] [data-act="urgency"]`).click();
+        await p.click('.menu button:has-text("Top of Soon")');
+        await p.waitForFunction((id) => Number(document.querySelector('#view [data-drop="soon"] [data-task]')?.dataset.task) === id, before.at(-1));
+        assert.deepEqual((await soon()).filter(mineOnly).map((t) => t.id), [before.at(-1), ...before.slice(0, -1)], 'your own order is what changed');
+        assert.deepEqual((await soon()).filter(theirsOnly).map((t) => t.id).sort(byId), (await tasks()).filter((t) => theirsOnly(t) && t.status === 'open' && t.effective_urgency === 'soon').map((t) => t.id).sort(byId));
+        // Take everything back from the agents: their side then says it is empty, in plain words.
+        for (const t of (await tasks()).filter((other) => other.owner === 'agent')) await api('PATCH', `/tasks/${t.id}`, { owner: 'me' });
+        await p.click('#who [data-who="agents"]');
+        await p.waitForSelector('#view .blank:has-text("Nothing with agents")');
+        assert.equal(await p.locator('#who [data-who="agents"] .badge').count(), 0);
+        assert.deepEqual(pageErrors, []);
+      });
+      await ctx.close();
+    }
+
     await check('Focus tab: the card shows the next task, Done completes it and the next one appears', async () => {
       await api('POST', '/reset');
       await page.click('#tabs [data-tab="list"]');
@@ -479,11 +837,15 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
         if (await page.locator('.menu button:has-text("Move to Later")').count()) {
           await page.click('.menu button:has-text("Move to Later")');
           await page.waitForFunction((x) => document.querySelector('.hero')?.dataset.task !== x, id);
+          // The card moves on at once, ahead of the server's answer; the server has it a moment later.
+          for (let tries = 0; tries < 40 && (await task(id)).urgency !== 'later'; tries += 1) await page.waitForTimeout(50);
           assert.equal((await task(id)).urgency, 'later');
           return;
         }
         await page.click('.menu button:has-text("Skip for now")');
-        await page.waitForTimeout(100);
+        // Wait for the card to show the next task, so the next press is on the task just read.
+        await page.waitForFunction((x) => document.querySelector('.hero')?.dataset.task !== x, id, { timeout: 3000 }).catch(() => {});
+        await settle(page);
       }
       assert.fail('no task offered a move');
     });
@@ -630,8 +992,9 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
     });
     await check('a tap during an animation still works when nothing moved under it', async () => {
       await page.click('[data-toggle="someday"]'); // changes a group far below; rows above stay put
-      await page.waitForTimeout(110);
-      assert.ok(await page.evaluate(() => document.getAnimations().some((a) => String(a.effect?.pseudoElement).startsWith('::view-transition'))), 'expected an animation to be running');
+      // The browser takes a moment to set the animation up, longer on a tall page: wait for it to be under way.
+      const moving = await page.waitForFunction(() => document.getAnimations().some((a) => String(a.effect?.pseudoElement).startsWith('::view-transition')), null, { polling: 'raf', timeout: 2000 }).then(() => true, () => false);
+      assert.ok(moving, 'expected an animation to be running');
       const row = page.locator('[data-drop="now"] [data-task]').first();
       const id = await row.getAttribute('data-task');
       const box = await row.locator('.task-title').boundingBox();
@@ -845,10 +1208,15 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
       await p.waitForSelector('[data-do="on"]');
       await p.tap('[data-do="on"]');
       await p.waitForSelector('[data-pref="agents"]');
-      assert.deepEqual(await lookup(), { subscribed: true, prefs: { morning: true, agents: true, timer: true, ready: true } });
+      assert.deepEqual(await lookup(), { subscribed: true, prefs: { morning: true, agents: true, asks: true, timer: true, ready: true } });
       await p.tap('[data-pref="agents"]');
       await p.waitForSelector('.notify-message:has-text("Saved")');
-      assert.deepEqual((await lookup()).prefs, { morning: true, agents: false, timer: true, ready: true });
+      assert.deepEqual((await lookup()).prefs, { morning: true, agents: false, asks: true, timer: true, ready: true });
+      // Questions from agents have a switch of their own.
+      assert.equal(await p.locator('[data-pref="asks"]').isChecked(), true);
+      await p.tap('[data-pref="asks"]');
+      await p.waitForFunction(() => document.querySelector('[data-pref="asks"]')?.checked === false && /Saved/.test(document.querySelector('.notify-message')?.textContent ?? ''));
+      assert.deepEqual((await lookup()).prefs, { morning: true, agents: false, asks: false, timer: true, ready: true });
       assert.equal(await p.locator('[data-pref="timer"]').isChecked(), true);
       assert.equal(await p.locator('[data-pref="agents"]').isChecked(), false);
       assert.equal(await p.locator('[data-pref="morning"]').isChecked(), true);
@@ -1006,7 +1374,7 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
   await context.close();
 
   // ---------- phone ----------
-  ({ page, context, errors } = await open(design, { phone: true, height: design === 'board' ? 880 : 2400 }));
+  ({ page, context, errors } = await open(design, { phone: true, height: design === 'board' ? 880 : design === 'duo' ? 4600 : 2400 }));
 
   await check('phone: press, hold and drag moves a task to another group', async () => {
     await showGroups[design](page);
@@ -1041,6 +1409,248 @@ for (const design of ['duo', 'daylight', 'board', 'focus', 'ledger']) {
   });
 
   if (design === 'duo') {
+    await check('phone: Needs you leads the Focus and List tabs, its cards fit the screen, and a tap answers', async () => {
+      await api('POST', '/reset');
+      await page.reload();
+      await page.waitForSelector('[data-task]');
+      await page.tap('#tabs [data-tab="focus"]');
+      await page.waitForSelector('#needs [data-ask]');
+      const width = page.viewportSize().width;
+      const needs = await page.locator('#needs').boundingBox();
+      const hero = await page.locator('#view .hero').boundingBox();
+      assert.ok(needs.y + needs.height <= hero.y + 1, 'the cards come before the next task');
+      for (const box of await page.locator('#needs .ask, #needs .ask-option, #needs .ask-own .input').evaluateAll((nodes) => nodes.map((n) => { const r = n.getBoundingClientRect(); return [r.left, r.right]; }))) {
+        assert.ok(box[0] >= 0 && box[1] <= width, `a card or a button runs off the screen: ${box}`);
+      }
+      // Buttons big enough for a thumb.
+      for (const height of await page.locator('#needs .ask-option').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().height))) assert.ok(height >= 44, `a choice is only ${height}px tall`);
+      const ask = await askAbout('Fill in the registration renewal');
+      await page.tap(`#needs [data-ask="${ask.id}"] [data-ask-option="go"]`);
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered [data-ask-undo]`);
+      assert.equal((await askAbout('Fill in the registration renewal')).answer.option, 'go');
+      await page.tap(`#needs [data-ask="${ask.id}"] [data-ask-undo]`);
+      await page.waitForSelector(`#needs [data-ask="${ask.id}"]:not(.is-answered)`);
+      assert.equal((await askAbout('Fill in the registration renewal')).status, 'open');
+      // The task behind a card is one tap away.
+      await page.tap(`#needs [data-ask="${ask.id}"] .ask-task`);
+      await page.waitForSelector(`.sheet-wrap.is-in .sheet [data-ask="${ask.id}"]`);
+      await page.goBack();
+      await page.waitForSelector('.sheet-wrap', { state: 'detached' });
+      await page.tap('#tabs [data-tab="list"]');
+      await page.waitForSelector('[data-drop="soon"]');
+      assert.equal(await page.locator('#needs [data-ask]').count(), 5);
+      // The other tabs are for sorting and looking back, so the cards stay out of the way there.
+      await page.tap('#tabs [data-tab="inbox"]');
+      await page.waitForSelector('#needs [data-ask]', { state: 'detached' });
+      await page.tap('#tabs [data-tab="list"]');
+      await page.waitForSelector('#needs [data-ask]');
+    });
+    await check('phone: the Mine / Agents / All switch has a line of its own above the list, and fits', async () => {
+      await api('POST', '/reset');
+      const ctx = await browser.newContext({ viewport: { width: 360, height: 800 }, isMobile: true, hasTouch: true, timezoneId: 'America/Los_Angeles' });
+      const p = await ctx.newPage();
+      await p.goto(`${origin}/demo/duo/`);
+      await p.waitForSelector('[data-task]');
+      assert.equal(await p.locator('#who').isVisible(), false, 'the top row is left to the date and the category switch');
+      assert.equal(await p.locator('#who-line [data-who="mine"].is-on').count(), 1);
+      const line = await p.locator('#who-line').boundingBox();
+      const needs = await p.locator('#needs').boundingBox();
+      assert.ok(line.y + line.height <= needs.y + 1, 'it comes before the questions and the list');
+      for (const box of await p.locator('#who-line button').evaluateAll((nodes) => nodes.map((n) => { const r = n.getBoundingClientRect(); return [r.left, r.right, r.height]; }))) {
+        assert.ok(box[0] >= 0 && box[1] <= 360, `a button runs off the screen: ${box}`);
+        assert.ok(box[2] >= 36, `a button is only ${box[2]}px tall`);
+      }
+      assert.ok((await p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) <= 1, 'nothing spills past the screen edge');
+      const theirs = (await tasks()).filter((t) => t.owner === 'agent' && t.status === 'open' && !t.held && (t.effective_urgency === 'now' || t.effective_urgency === 'soon')).map((t) => t.id);
+      assert.ok(!theirs.includes(Number(await p.locator('#view .hero').getAttribute('data-task'))));
+      await p.tap('#who-line [data-who="agents"]');
+      await p.waitForFunction((ids) => ids.includes(Number(document.querySelector('#view .hero')?.dataset.task)), theirs);
+      assert.equal(await p.locator('#who-line [data-who="agents"].is-on').count(), 1);
+      // It is there on every tab, since it narrows every tab.
+      await p.tap('#tabs [data-tab="waiting"]');
+      await p.waitForSelector('#tabs [data-tab="waiting"].is-on');
+      assert.equal(await p.locator('#who-line').isVisible(), true);
+      await ctx.close();
+    });
+    // ---- the PIN on locked questions, at phone size ----
+    {
+      await api('POST', '/reset');
+      const ctx = await browser.newContext({ viewport: { width: 412, height: 880 }, isMobile: true, hasTouch: true, timezoneId: 'America/Los_Angeles' });
+      await ctx.addInitScript(() => localStorage.setItem('duo.who', 'all'));
+      const p = await ctx.newPage();
+      const pageErrors = [];
+      p.on('pageerror', (e) => pageErrors.push(String(e)));
+      await p.goto(`${origin}/demo/duo/`);
+      await p.waitForSelector('#needs [data-ask]');
+      const locked = async () => askAbout('Send the signed renewal');
+      const lockNow = async () => (await api('GET', '/state')).lock;
+      const cardOf = (id) => p.locator(`#needs [data-ask="${id}"]`);
+      const tryPin = async (id, digits) => {
+        await cardOf(id).locator('[data-ask-pin]').fill(digits);
+        await cardOf(id).locator('.ask-option.is-main').tap();
+      };
+      // Everything this device has kept: its settings, and its copy of the list and waiting changes.
+      const keptOnDevice = () => p.evaluate(async () => {
+        let text = JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage });
+        for (const { name } of await indexedDB.databases()) {
+          const db = await new Promise((done, fail) => { const request = indexedDB.open(name); request.onsuccess = () => done(request.result); request.onerror = () => fail(request.error); });
+          for (const store of db.objectStoreNames) {
+            text += JSON.stringify(await new Promise((done) => { const request = db.transaction(store).objectStore(store).getAll(); request.onsuccess = () => done(request.result); }));
+          }
+          db.close();
+        }
+        return text;
+      });
+
+      await check('phone: a locked card has a PIN box above its main button; a wrong PIN is counted, the right one answers', async () => {
+        const ask = await locked();
+        const card = cardOf(ask.id);
+        await card.scrollIntoViewIfNeeded();
+        const pin = card.locator('[data-ask-pin]');
+        const box = await pin.boundingBox();
+        const main = await card.locator('.ask-option.is-main').boundingBox();
+        assert.ok(box.height >= 44, `the PIN box is only ${box.height}px tall`);
+        assert.ok(box.x >= 0 && box.x + box.width <= 412 && main.x + main.width <= 412, 'it fits the screen');
+        assert.ok(box.y + box.height <= main.y, 'the PIN comes before the button it goes with');
+        assert.equal(await pin.getAttribute('inputmode'), 'numeric', 'the phone offers its number pad');
+        assert.equal(await pin.getAttribute('autocomplete'), 'off');
+        assert.match(await card.textContent(), /On this sample list the PIN is 246810\./);
+        assert.ok((await p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) <= 1, 'nothing spills past the screen edge');
+
+        await card.locator('.ask-option.is-main').tap();
+        await p.waitForSelector('.toast:has-text("Type your 6-digit PIN, then choose.")');
+        assert.deepEqual([(await locked()).status, (await lockNow()).tries_left], ['open', 5], 'nothing was sent');
+        // Only digits go in, six at most, and they show as dots.
+        await pin.tap();
+        await pin.pressSequentially('1a3 5-7b9.04');
+        assert.equal(await pin.inputValue(), '135790');
+        assert.equal(await pin.evaluate((node) => getComputedStyle(node).webkitTextSecurity), 'disc');
+        await card.locator('.ask-option.is-main').tap();
+        await p.waitForSelector('.toast:has-text("That PIN is not right. 4 tries left before locked questions pause for 15 minutes.")');
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"] .ask-pin-tries:has-text("4 tries left before locked questions pause for 15 minutes.")`);
+        assert.equal(await pin.inputValue(), '', 'the PIN is typed again each time');
+        assert.equal((await locked()).status, 'open');
+
+        await tryPin(ask.id, '246810');
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered [data-ask-undo]`);
+        assert.match(await card.textContent(), /Answered: Send it · PIN checked/);
+        assert.equal((await locked()).answer.verified, true);
+        // Taking it back needs no PIN; answering again does.
+        await card.locator('[data-ask-undo]').tap();
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"] [data-ask-pin]`);
+        assert.equal(await card.locator('[data-ask-pin]').inputValue(), '');
+        assert.deepEqual([(await locked()).status, (await locked()).answer], ['open', null]);
+      });
+
+      await check('phone: with no PIN set, the locked card offers to set one, and the PIN is set from there', async () => {
+        const ask = await locked();
+        const card = cardOf(ask.id);
+        // As after the reset command has been run on the machine.
+        app.demo.clearLock();
+        app.demo.emit();
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"] [data-ask-setpin]`);
+        assert.match(await card.locator('.ask-lock').textContent(), /This question is locked\. Answering it needs a PIN, and none is set yet\./);
+        assert.equal(await card.locator('[data-ask-setpin]').textContent(), 'Set a PIN to answer locked questions');
+        assert.equal(await card.locator('[data-ask-option]:not(:disabled), .ask-own :not(:disabled), [data-ask-pin]').count(), 0, 'until then nothing on it can be pressed');
+        await card.locator('[data-ask-setpin]').tap();
+        await p.waitForSelector('.dialog-pin');
+        const dialog = p.locator('.dialog-pin');
+        assert.match(await dialog.textContent(), /Some questions from agents are locked.*typed each time.*cannot be reset from the app.*node src\/reset-pin\.js/s);
+        assert.equal(await dialog.locator('.pin-box').count(), 2, 'no current PIN to give');
+        const within = await dialog.boundingBox();
+        assert.ok(within.x >= 0 && within.x + within.width <= 412 && within.y >= 0 && within.y + within.height <= 880, 'the whole dialog is on the screen');
+        const fillBoth = async (first, second = first) => { await dialog.locator('[name="pin"]').fill(first); await dialog.locator('[name="again"]').fill(second); await dialog.locator('[type="submit"]').tap(); };
+        await fillBoth('40719');
+        await p.waitForSelector('.pin-problem:has-text("A PIN is exactly 6 digits.")');
+        await fillBoth('407193', '407194');
+        await p.waitForSelector('.pin-problem:has-text("The two do not match.")');
+        await fillBoth('123456');
+        await p.waitForSelector('.pin-problem:has-text("one of the first anyone would guess")');
+        assert.equal((await lockNow()).ready, false);
+        await fillBoth('407193');
+        await p.waitForSelector('.toast:has-text("PIN set. You will type it for each locked question.")');
+        await p.waitForSelector('.dialog-pin', { state: 'detached' });
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"] [data-ask-pin]`);
+        assert.deepEqual([(await lockNow()).ready, (await lockNow()).sample_pin], [true, null]);
+        assert.ok(!(await card.textContent()).includes('sample list the PIN'), 'the card no longer names a PIN that is not the PIN');
+      });
+
+      await check('phone: five wrong tries pause locked questions; the card says how long is left, and afterwards the right PIN answers', async () => {
+        const ask = await locked();
+        const card = cardOf(ask.id);
+        for (const left of [4, 3, 2, 1]) {
+          await tryPin(ask.id, '135790');
+          await p.waitForSelector(`#needs [data-ask="${ask.id}"] .ask-pin-tries:has-text("${left === 1 ? '1 try' : `${left} tries`} left")`);
+        }
+        await tryPin(ask.id, '135790');
+        await p.waitForSelector('.toast:has-text("That was 5 wrong tries in a row, so locked questions are paused for 15 minutes.")');
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"].is-locked .ask-lock:has-text("Locked questions are paused after 5 wrong PIN tries. Try again in 15 minutes.")`);
+        assert.equal(await card.locator('[data-ask-option]:not(:disabled), .ask-own :not(:disabled), [data-ask-pin]').count(), 0, 'nothing on it can be pressed, and there is no PIN box');
+        // The server holds the pause, whatever a device sends: even the right PIN waits.
+        const during = await fetch(`${origin}/demo/api/asks/${ask.id}/answer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ option: 'send', pin: '407193' }) });
+        assert.deepEqual([during.status, (await during.json()).error], [403, 'Locked questions are paused after 5 wrong PIN tries. Try again in 15 minutes.']);
+        assert.equal((await locked()).status, 'open');
+        // The other questions are answered as always.
+        const dentist = await askAbout('Which dentist appointment');
+        await cardOf(dentist.id).locator('[data-ask-option="thu"]').tap();
+        await p.waitForSelector(`#needs [data-ask="${dentist.id}"].is-answered`);
+        // The place where the PIN is changed says the same, and offers nothing to type into.
+        await p.tap('#more');
+        await p.tap('.menu button:has-text("PIN for locked questions")');
+        await p.waitForSelector('.dialog-pin .ask-lock:has-text("Try again in 15 minutes.")');
+        assert.equal(await p.locator('.dialog-pin .pin-box, .dialog-pin [type="submit"]').count(), 0);
+        await p.tap('.dialog-pin .ask-actions [data-close]');
+        await p.waitForSelector('.dialog-pin', { state: 'detached' });
+
+        passMinutes(14);
+        app.demo.emit();
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"] .ask-lock:has-text("Try again in 1 minute.")`);
+        passMinutes(1);
+        app.demo.emit();
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"] [data-ask-pin]`);
+        assert.equal(await card.locator('.ask-pin-tries').count(), 0, 'five fresh tries');
+        await tryPin(ask.id, '407193');
+        await p.waitForSelector(`#needs [data-ask="${ask.id}"].is-answered`);
+        assert.deepEqual([(await locked()).answer.option, (await locked()).answer.verified], ['send', true]);
+        // The PIN went to the server with the answer and was kept nowhere on the phone.
+        const kept = await keptOnDevice();
+        assert.ok(kept.includes('Send the signed renewal'), 'this device does keep its copy of the list');
+        assert.ok(!kept.includes('407193') && !kept.includes('135790'), 'but never a PIN');
+      });
+
+      await check('phone: the ⋯ menu changes the PIN, which takes the current one', async () => {
+        await p.waitForSelector('.toast', { state: 'detached', timeout: 8000 }).catch(() => {});
+        await p.tap('#more');
+        assert.match(await p.locator('.menu button:has-text("PIN for locked questions")').textContent(), /Change it/);
+        await p.tap('.menu button:has-text("PIN for locked questions")');
+        await p.waitForSelector('.dialog-pin');
+        const dialog = p.locator('.dialog-pin');
+        assert.match(await dialog.textContent(), /A PIN is set.*To change it, type the current PIN and then the new one\..*Forgotten it\? It cannot be reset from the app\./s);
+        assert.equal(await dialog.locator('.pin-box').count(), 3);
+        await dialog.locator('[name="current"]').fill('300300');
+        await dialog.locator('[name="pin"]').fill('582604');
+        await dialog.locator('[name="again"]').fill('582604');
+        await dialog.locator('[type="submit"]').tap();
+        await p.waitForSelector('.pin-problem:has-text("The current PIN is not right. 4 tries left before locked questions pause for 15 minutes.")');
+        assert.deepEqual([await dialog.locator('[name="current"]').inputValue(), await dialog.locator('[name="pin"]').inputValue()], ['', '582604'], 'the current PIN is typed again; the new one is kept');
+        await dialog.locator('[name="current"]').fill('407193');
+        await dialog.locator('[type="submit"]').tap();
+        await p.waitForSelector('.toast:has-text("PIN changed. Use the new one from now on.")');
+        await p.waitForSelector('.dialog-pin', { state: 'detached' });
+        // A new locked question: the old PIN is refused, the new one answers.
+        const target = await byTitle('Approve Friday payroll');
+        const asked = app.demo.askOwner(target.id, { kind: 'approve', question: 'Release Friday payroll, $8,412.60?', detail: 'Six people, from the payroll account, to arrive Friday.', options: [{ id: 'release', label: 'Release it' }, { id: 'hold', label: 'Hold' }], protected: true }, 'e2e agent');
+        await p.waitForSelector(`#needs [data-ask="${asked.id}"] [data-ask-pin]`);
+        await tryPin(asked.id, '407193');
+        await p.waitForSelector(`#needs [data-ask="${asked.id}"] .ask-pin-tries:has-text("4 tries left")`);
+        await tryPin(asked.id, '582604');
+        await p.waitForSelector(`#needs [data-ask="${asked.id}"].is-answered`);
+        assert.equal((await asks()).find((other) => other.id === asked.id).answer.verified, true);
+        assert.ok(!(await keptOnDevice()).includes('582604'));
+        assert.deepEqual(pageErrors, []);
+      });
+      await ctx.close();
+    }
     await check('phone: Focus tab shows the card with a short queue and a link to the whole list', async () => {
       await page.tap('#tabs [data-tab="focus"]');
       await page.waitForSelector('.hero[data-task]');

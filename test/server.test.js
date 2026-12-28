@@ -126,10 +126,10 @@ test('a finished task can be deleted over the JSON API; a task on the list canno
   assert.ok(!done.body.tasks.some((t) => t.id === task.id));
 });
 
-test('an agent gets exactly seven tools, and none of them deletes anything', async () => {
+test('an agent gets exactly eleven tools, and none of them deletes anything', async () => {
   const { client } = await agent('claude (test)');
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((t) => t.name).sort(), ['add_comment', 'add_task', 'get_task', 'next_task', 'search_tasks', 'track_time', 'update_task']);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['ack_answer', 'add_comment', 'add_task', 'ask_owner', 'get_task', 'list_answers', 'next_task', 'search_tasks', 'track_time', 'update_task', 'withdraw_ask']);
   // Erasing a task is the owner's own doing: no agent has a tool for it.
   assert.ok(!tools.some((t) => /delete|erase|remove|purge/i.test(`${t.name} ${t.description ?? ''}`)));
   assert.match(client.getInstructions(), /master todo list/);
@@ -212,7 +212,7 @@ test('the demo list can be reset to its sample tasks', async () => {
 
 // ---- the agent-only door ----
 
-test('the agent-only door offers the seven tools and nothing else', async () => {
+test('the agent-only door offers the eleven tools and nothing else', async () => {
   const log = [];
   const scoped = createApp({ memory: true, agentCategories: ['Work'], agentLog: (entry) => log.push(entry) });
   await new Promise((done) => scoped.agentServer.listen(0, '127.0.0.1', done));
@@ -225,7 +225,7 @@ test('the agent-only door offers the seven tools and nothing else', async () => 
     assert.equal((await fetch(`${door}/mcp`)).status, 405);
     const client = new Client({ name: 'test-client', version: '0' });
     await client.connect(new StreamableHTTPClientTransport(new URL(`${door}/mcp?agent=you`)));
-    assert.equal((await client.listTools()).tools.length, 7);
+    assert.equal((await client.listTools()).tools.length, 11);
     assert.match(client.getInstructions(), /can only see and change tasks in: Work/);
     await client.callTool({ name: 'add_task', arguments: { title: 'Named myself the owner' } });
     assert.equal(scoped.real.activity(1)[0].actor, 'agent', 'an agent cannot log its work as the owner');

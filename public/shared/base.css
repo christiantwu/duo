@@ -275,3 +275,77 @@ input[type="date"].input { min-width: 0; color-scheme: light dark; }
 
 .empty { color: var(--muted); font-size: 14px; padding: 14px 4px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* ---- a question from an agent (see asks.js) ---- */
+.ask {
+  --ask: var(--u-soon);
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px 14px 14px 16px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-left: 4px solid var(--ask); border-radius: var(--radius);
+}
+.ask-approve { --ask: var(--accent); }
+.ask-from { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12.5px; color: var(--muted); }
+.ask-kind { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text); }
+.ask-locked-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; border: 1px solid currentColor; border-radius: 999px; padding: 1px 7px; }
+.ask-q { margin: 0; font: 650 17px/1.3 var(--font-heading); letter-spacing: 0; overflow-wrap: anywhere; }
+.ask-task { display: block; min-width: 0; max-width: 100%; align-self: flex-start; padding: 2px 0; text-align: left; font-size: 13.5px; color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ask-task:hover { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.ask-ref { margin-right: 6px; font-weight: 700; }
+.ask-detail { margin: 0; font-size: 14.5px; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+.ask-detail .link { font-size: inherit; padding: 0; }
+.ask-options { display: flex; flex-direction: column; gap: 8px; }
+.ask-options-row { flex-direction: row; flex-wrap: wrap; }
+.ask-option {
+  display: flex; flex-direction: column; justify-content: center; gap: 2px; min-height: 46px; padding: 9px 14px; text-align: left;
+  background: var(--surface); border: 1px solid var(--border); border-radius: calc(var(--radius) * 0.75);
+}
+.ask-option:hover:not(:disabled) { background: var(--surface-2); }
+.ask-option.is-suggested { border-color: var(--accent); }
+.ask-option-label { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 15px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+.ask-option-about { font-size: 13.5px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+.ask-suggested { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--accent); border: 1px solid currentColor; border-radius: 999px; padding: 1px 7px; white-space: nowrap; }
+/* An OK leads with one main button; what else can be said sits beside it. */
+.ask-approve .ask-option.is-main { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.ask-approve .ask-option.is-main:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+.ask-approve .ask-option.is-main .ask-suggested, .ask-approve .ask-option.is-main .ask-option-about { color: inherit; }
+.ask-approve .ask-option.is-main .ask-option-about { opacity: 0.88; }
+.ask-options-row .ask-option { flex: 0 1 auto; }
+.ask-options-row .ask-option.is-main { flex: 1 1 140px; }
+.ask-option:disabled, .ask-own :disabled, .ask-stand input:disabled { opacity: 0.5; cursor: not-allowed; }
+.ask-own { display: flex; gap: 8px; }
+.ask-own .input { flex: 1; min-width: 0; }
+.ask-stand { display: flex; align-items: flex-start; gap: 10px; font-size: 14.5px; cursor: pointer; }
+.ask-stand input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); }
+.ask-stand small { display: block; font-size: 12.5px; color: var(--muted); }
+.ask-lock { margin: 0; padding: 10px 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; font-size: 14px; line-height: 1.45; border-radius: calc(var(--radius) * 0.75); background: color-mix(in srgb, var(--u-soon) 14%, var(--surface)); }
+.ask-lock p { margin: 0; }
+.ask-lock .btn { min-height: 44px; white-space: normal; text-align: left; }
+/* A locked question: your PIN, then the choice. The digits show as dots. */
+.ask-pin { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: calc(var(--radius) * 0.75); background: color-mix(in srgb, var(--u-soon) 14%, var(--surface)); }
+.ask-pin label { display: flex; align-items: center; gap: 10px; font-size: 14.5px; font-weight: 650; }
+.ask-pin .input, .pin-box { -webkit-text-security: disc; font-variant-numeric: tabular-nums; letter-spacing: 0.3em; }
+.ask-pin .input::placeholder, .pin-box::placeholder { letter-spacing: 0; }
+.ask-pin .input { flex: 0 1 9.5em; min-width: 0; min-height: 44px; }
+.ask-pin-hint, .ask-pin-tries { margin: 0; font-size: 13.5px; line-height: 1.45; }
+.ask-pin-hint { color: var(--muted); }
+.ask-pin-hint b { color: var(--text); }
+.ask-pin-tries { font-weight: 650; }
+/* Setting or changing the PIN. */
+.pin-form { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 0; font-size: 14px; line-height: 1.45; }
+.pin-form p { margin: 0; }
+.pin-about { display: flex; flex-direction: column; gap: 8px; }
+.pin-fields { display: flex; flex-direction: column; gap: 8px; }
+.pin-field { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-weight: 650; }
+.pin-field .input { flex: 0 1 10em; min-width: 0; min-height: 44px; }
+.pin-problem { padding: 9px 12px; border-radius: calc(var(--radius) * 0.75); font-weight: 650; background: color-mix(in srgb, var(--u-now) 14%, var(--surface)); }
+.pin-forgot { font-size: 13px; color: var(--muted); }
+.pin-forgot code { font-size: 12.5px; padding: 1px 5px; border-radius: 4px; background: var(--surface-2); color: var(--text); white-space: nowrap; }
+.pin-form .ask-actions { padding: 2px 0 16px; }
+.ask.is-answered { --ask: var(--muted); }
+.ask-done { margin: 0; display: flex; align-items: center; gap: 10px; font-size: 15px; }
+.ask-done > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ask-tick { flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: var(--accent); color: var(--accent-text); font-size: 13px; font-weight: 700; }
+.ask-always { color: var(--muted); }
+.ask-undo { min-height: 36px; }
+.ask-note { margin: 0; font-size: 13px; color: var(--muted); }
+.m-ask { font-weight: 700; color: var(--text); }
+.m-ask::before { content: "● "; color: var(--u-soon); }

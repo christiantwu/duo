@@ -37,7 +37,7 @@ export async function api(method, path, body, headers = {}) {
     clearTimeout(timer);
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status}).`), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (${res.status}).`), { status: res.status, data });
   return data;
 }
 
@@ -77,7 +77,10 @@ export const state = {
   categories: [],
   timer: null, // your running timer: { id, task_id, ref, title, started_at, seconds }
   review: [], // timers that stopped themselves and need their length checked
+  asks: [], // questions agents have put to you: open ones, and ones you answered a moment ago
+  lock: { ready: false, method: 'pin', locked_for: 0, tries_left: 5, set_at: null, message: '' }, // the PIN on locked questions: set or not, and any pause (never the PIN)
   filter: readFilter(), // 'all' or a category id
+  who: 'all', // whose tasks show: 'mine', 'agents' or 'all'. A design that offers the choice sets it (setWho).
 };
 
 function readFilter() {
@@ -97,6 +100,12 @@ function notify() {
 export function setFilter(value) {
   state.filter = value === 'all' ? 'all' : Number(value);
   localStorage.setItem('todo.filter', String(state.filter));
+  notify();
+}
+
+/** Show your own tasks ('mine'), the ones handed to agents ('agents'), or both ('all'). */
+export function setWho(value) {
+  state.who = value === 'mine' || value === 'agents' ? value : 'all';
   notify();
 }
 
@@ -137,19 +146,20 @@ function rebuild({ fresh = false } = {}) {
   const today = here > base.today ? here : base.today;
   let tasks = [...base.tasks];
   let timer = base.timer ?? null;
+  let asks = base.asks ?? [];
   closedLocal = [];
   if (pending.length || today !== base.today) {
-    const list = { tasks: structuredClone(base.tasks), categories: base.categories, timer: timer ? { ...timer } : null, closed: [] };
+    const list = { tasks: structuredClone(base.tasks), categories: base.categories, timer: timer ? { ...timer } : null, closed: [], asks: structuredClone(asks) };
     for (const op of pending) {
       try {
         applyLocal(list, op);
       } catch { /* it no longer fits the list as it is now; the server decides when it is sent */ }
     }
     derive(list.tasks, today);
-    ({ tasks, timer } = list);
+    ({ tasks, timer, asks } = list);
     closedLocal = list.closed;
   }
-  Object.assign(state, { loaded: true, error: null, today, timeZone, design: base.design, tasks, categories: base.categories, review: base.review ?? [], pending: pending.length });
+  Object.assign(state, { loaded: true, error: null, today, timeZone, design: base.design, tasks, categories: base.categories, review: base.review ?? [], asks, lock: base.lock ?? state.lock, pending: pending.length });
   // A fresh answer says how long the timer has run. Otherwise keep the clock already on screen
   // going, or, when the app has just opened, count from when the timer started.
   const onScreen = timer && state.timer && state.timer.task_id === timer.task_id;
@@ -162,46 +172,63 @@ function accept(data) {
   state.syncedAt = Date.now();
   state.offline = false;
   kvSet('snapshot', { at: state.syncedAt, data });
+  noteGrace(data.asks);
+  notePause(data.lock);
   rebuild({ fresh: true });
 }
 
 let started = false;
 let loading = null;
+let again = false; // something changed while the list was already being fetched
 export function load() {
-  // Collapse bursts of reload requests (several changes arriving together) into one fetch.
-  loading ??= (async () => {
-    // Opening the app shows this device's copy at once; the server's answer follows.
-    if (!started) {
-      started = true;
-      const [kept, queued, problems] = await Promise.all([kvGet('snapshot'), outboxAll(), kvGet('problems')]);
-      pending = queued;
-      state.problems = problems ?? [];
-      if (kept && !base) {
-        base = kept.data;
-        state.syncedAt = kept.at;
-        rebuild();
-        notify();
-      }
-    }
-    if (flushing) await flushing;
-    const mine = epoch;
-    try {
-      const data = await api('GET', '/state');
-      if (mine === epoch) accept(data);
-    } catch (error) {
-      if (error.network && base) {
-        state.offline = true;
-        rebuild();
-      } else {
-        state.error = error.message;
-      }
-    }
-    if (pending.length && !state.offline) flush();
+  // Collapse bursts of reload requests (several changes arriving together) into one fetch. A
+  // request that arrives while a fetch is on its way may be about a change that fetch was too
+  // early to see, so it is followed by one more.
+  if (loading) {
+    again = true;
+    return loading;
+  }
+  loading = (async () => {
+    do {
+      again = false;
+      await loadOnce();
+      if (again) notify();
+    } while (again);
   })().finally(() => {
     loading = null;
     notify();
   });
   return loading;
+}
+
+async function loadOnce() {
+  // Opening the app shows this device's copy at once; the server's answer follows.
+  if (!started) {
+    started = true;
+    const [kept, queued, problems] = await Promise.all([kvGet('snapshot'), outboxAll(), kvGet('problems')]);
+    pending = queued;
+    state.problems = problems ?? [];
+    if (kept && !base) {
+      base = kept.data;
+      state.syncedAt = kept.at;
+      rebuild();
+      notify();
+    }
+  }
+  if (flushing) await flushing;
+  const mine = epoch;
+  try {
+    const data = await api('GET', '/state');
+    if (mine === epoch) accept(data);
+  } catch (error) {
+    if (error.network && base) {
+      state.offline = true;
+      rebuild();
+    } else {
+      state.error = error.message;
+    }
+  }
+  if (pending.length && !state.offline) flush();
 }
 
 // ---- changes made here, waiting to be sent ----
@@ -284,7 +311,7 @@ function remember(task) {
 async function enqueue(op) {
   if (!base) throw Object.assign(new Error('Cannot reach the list. Check your connection.'), { network: true });
   // Tried on a copy first: a change the rules refuse is refused here, before it is kept.
-  const list = { tasks: structuredClone(state.tasks), categories: state.categories, timer: state.timer ? { ...state.timer } : null, closed: structuredClone(closedLocal) };
+  const list = { tasks: structuredClone(state.tasks), categories: state.categories, timer: state.timer ? { ...state.timer } : null, closed: structuredClone(closedLocal), asks: structuredClone(state.asks) };
   const out = applyLocal(list, op, {});
   op.local = { ...op.local, changes: out.changes ?? null };
   const seq = await outboxAdd(op);
@@ -467,6 +494,111 @@ export function tickTimers() {
 // second, whenever the timer happened to start. It only touches the page when the text changes.
 setInterval(tickTimers, 250);
 
+// ---- questions from agents ----
+//
+// An agent can put a question on a task; you answer it with a tap. For a few seconds after
+// answering you can take the answer back: the server says how long is left, and from there this
+// device counts on its own steady clock, as it does for the timer.
+
+const undoUntil = new Map(); // question id -> when, on this device's clock, Undo stops working
+let graceTimer;
+
+function noteGrace(asks) {
+  for (const ask of asks ?? []) {
+    if (ask.answer?.retract_ms > 0) undoUntil.set(ask.id, performance.now() + ask.answer.retract_ms);
+    else undoUntil.delete(ask.id);
+  }
+  clearTimeout(graceTimer);
+  const next = Math.min(...undoUntil.values());
+  // When the time is up the card goes away by itself.
+  if (Number.isFinite(next)) graceTimer = setTimeout(() => { noteGraceOver(); notify(); }, Math.max(60, next - performance.now() + 40));
+}
+
+function noteGraceOver() {
+  const now = performance.now();
+  for (const [id, until] of undoUntil) if (until <= now) undoUntil.delete(id);
+  noteGrace([]);
+}
+
+/** Can this answer still be taken back? Yes while it waits on this device, and for a moment after it is sent. */
+export const canUndoAnswer = (ask) => !!ask.answer && (!!ask.answer.unsent || (undoUntil.get(ask.id) ?? 0) > performance.now());
+
+/** A question that still belongs on screen: open, being sent, or answered so recently that it can be undone. */
+const askShowing = (ask) => ask.status === 'open' || !!ask.answer?.sending || canUndoAnswer(ask);
+
+/** The question showing on a task, or null. */
+export function askFor(taskId) {
+  return state.asks.find((ask) => ask.task_id === taskId && askShowing(ask)) ?? null;
+}
+
+/**
+ * What needs you, in the order of the list (what is due first, then Now, then Soon, and so on),
+ * whoever the task belongs to: a question from an agent is yours to answer even when the task is theirs.
+ * `decide` are choices that are yours to make, `approve` is work an agent is ready to do.
+ * `open` counts the ones not answered yet, and `elsewhere` those in categories not showing.
+ */
+export function needsYou(tasks = inCategory()) {
+  const all = new Map(state.tasks.map((task) => [task.id, task]));
+  const showing = new Set(tasks.map((task) => task.id));
+  const items = state.asks.filter(askShowing).map((ask) => ({ ask, task: all.get(ask.task_id) })).filter((item) => item.task);
+  const here = items.filter((item) => showing.has(item.task.id)).sort((a, b) => compare(a.task, b.task) || a.ask.id - b.ask.id);
+  return {
+    decide: here.filter((item) => item.ask.kind === 'choice'),
+    approve: here.filter((item) => item.ask.kind === 'approve'),
+    open: here.filter((item) => item.ask.status === 'open').length,
+    elsewhere: items.filter((item) => !showing.has(item.task.id) && item.ask.status === 'open').length,
+  };
+}
+
+/** Put a question on screen as the server has it now. */
+// ---- the PIN on locked questions ----
+//
+// A locked question is answered with your PIN, typed for that one answer. This device never
+// keeps it: it goes to the server with the answer and is forgotten. After five wrong tries the
+// server pauses locked answering for a while; it says how long is left, and from there this
+// device counts on its own steady clock.
+
+let pauseUntil = 0;
+let pauseTimer;
+
+function notePause(lock) {
+  clearTimeout(pauseTimer);
+  pauseUntil = lock?.locked_for > 0 ? performance.now() + lock.locked_for * 1000 : 0;
+  if (pauseUntil) tickPause();
+}
+
+function tickPause() {
+  clearTimeout(pauseTimer);
+  const left = pauseUntil - performance.now();
+  // When the pause is over, ask the server: it is the one that decides.
+  if (left <= 0) { pauseUntil = 0; load(); return; }
+  // Until then, keep "try again in 12 minutes" on the cards up to date.
+  pauseTimer = setTimeout(() => { notify(); tickPause(); }, Math.min(left + 300, 20_000));
+}
+
+/** Seconds until locked questions can be answered again; 0 when they are not paused. */
+export const lockPause = () => (pauseUntil ? Math.max(0, Math.ceil((pauseUntil - performance.now()) / 1000)) : 0);
+
+/** The server's latest word on the lock, from a reply that carried it. */
+function putLock(lock) {
+  if (!lock) return;
+  if (base) base.lock = lock;
+  state.lock = lock;
+  notePause(lock);
+}
+
+const isPin = (value) => /^\d{6}$/.test(String(value ?? ''));
+
+function putAsk(ask) {
+  for (const list of [base?.asks, state.asks]) {
+    if (!list) continue;
+    const index = list.findIndex((other) => other.id === ask.id);
+    if (index >= 0) list[index] = ask;
+    else list.push(ask);
+  }
+  noteGrace([ask]);
+}
+
 // ---- selectors ----
 
 export function categoryById(id) {
@@ -474,9 +606,28 @@ export function categoryById(id) {
 }
 
 /** Tasks in the chosen category. Unsorted inbox items have no category yet, so they always show. */
-export function visible() {
+export function inCategory() {
   if (state.filter === 'all') return state.tasks;
   return state.tasks.filter((t) => t.category_id === state.filter || (t.status === 'inbox' && t.category_id === null));
+}
+
+/**
+ * Does this task belong in the view chosen with setWho? Yours, or the ones handed to an agent.
+ * Inbox items show either way: sorting them is yours to do, whoever is to do the work.
+ */
+export const inWho = (task) => state.who === 'all' || task.status === 'inbox' || (task.owner === 'agent') === (state.who === 'agents');
+
+/** The tasks on screen: the chosen category, narrowed to yours or the agents' when that is chosen. */
+export function visible() {
+  const tasks = inCategory();
+  return state.who === 'all' ? tasks : tasks.filter(inWho);
+}
+
+/** How many unfinished tasks in the chosen category are yours, and how many are with agents. */
+export function whoCounts() {
+  const out = { mine: 0, agents: 0 };
+  for (const task of inCategory()) if (task.status !== 'inbox') out[task.owner === 'agent' ? 'agents' : 'mine'] += 1;
+  return out;
 }
 
 // `compare` is the list's order: the group, what is due first, then where you put each task.
@@ -564,6 +715,39 @@ export const prune = (list) => (Array.isArray(list) ? list.filter((task) => !rem
 /** A task as it is on screen now (with everything worked out), wherever it ended up. */
 const shown = (id) => state.tasks.find((t) => t.id === id) ?? closedLocal.find((t) => t.id === id) ?? null;
 const brief = (task) => ({ id: task.id, ref: task.ref, title: task.title, status: task.status });
+
+/**
+ * Answer a locked question. The PIN goes to the server with this one request and nowhere else:
+ * not into the list of changes waiting to be sent, not into this device's storage. Nothing is
+ * shown as answered until the server has checked it.
+ */
+async function answerLocked(ask, body, pin) {
+  if (!state.lock?.ready) throw new Error('This question is locked. Set a PIN to answer it.');
+  if (lockPause()) throw new Error(pauseNote());
+  if (!isPin(pin)) throw Object.assign(new Error('Type your 6-digit PIN, then choose.'), { needsPin: true });
+  let data;
+  try {
+    data = await api('POST', `/asks/${ask.id}/answer`, { ...body, pin });
+  } catch (error) {
+    if (error.network) throw new Error('This question is locked, so answering it needs a connection.');
+    putLock(error.data?.lock);
+    notify();
+    // Anything else (answered elsewhere, withdrawn): show the list as it really is.
+    if (!error.data?.lock) await load();
+    throw error;
+  }
+  putLock(data.lock);
+  putAsk(data.ask);
+  notify();
+  load();
+  return undefined;
+}
+
+/** "Try again in 12 minutes", for a card or a refusal while locked answering is paused. */
+export function pauseNote() {
+  const minutes = Math.max(1, Math.ceil(lockPause() / 60));
+  return `Locked questions are paused after 5 wrong PIN tries. Try again in ${minutes === 1 ? '1 minute' : `${minutes} minutes`}.`;
+}
 
 export const actions = {
   realId,
@@ -842,6 +1026,76 @@ export const actions = {
 
   fetchTimeSummary: (days = 7) => cachedGet(`/time/summary?days=${days}`),
 
+  /**
+   * Answer a question an agent asked: one of its options, your own words, or both. It shows as
+   * answered at once. With no connection the answer is kept on this device and sent later,
+   * except for a locked question: that one takes your PIN and is only ever answered live.
+   */
+  async answerAsk(askId, { option = null, text = '', standing = false, pin = '' } = {}) {
+    const ask = state.asks.find((other) => other.id === askId);
+    if (!ask || ask.status !== 'open') throw new Error('That question is no longer open.');
+    const words = String(text ?? '').trim();
+    if (!option && !words) throw new Error('Pick one of the choices, or write what you want done.');
+    const body = { option: option || null, text: words, standing: !!standing };
+    if (ask.protected) return answerLocked(ask, body, pin);
+    const picked = ask.options.find((item) => item.id === option);
+    const waiting = state.offline || pending.length > 0;
+    if (!waiting) {
+      // Shown at once, ahead of the server's answer.
+      const index = state.asks.indexOf(ask);
+      state.asks = state.asks.with(index, { ...ask, status: 'answered', answer: { option: body.option, option_label: picked?.label ?? null, text: words, standing: body.standing, verified: false, answered_at: new Date().toISOString(), sending: true } });
+      notify();
+    }
+    try {
+      const { data } = await change('POST', `/asks/${askId}/answer`, body, { local: { ask_id: askId, label: `Answering “${ask.question}”` } });
+      if (data) {
+        putAsk(data.ask);
+        notify();
+      }
+    } catch (error) {
+      if (!waiting) { rebuild(); notify(); await load(); }
+      throw error;
+    }
+    return undefined;
+  },
+
+  /**
+   * Set the PIN for locked questions, or change it (which takes the current one). There is no
+   * clearing it from the app: a forgotten PIN is reset on the machine that runs the list.
+   */
+  async setPin({ pin, current = '' }) {
+    if (!isPin(pin)) throw new Error('A PIN is exactly 6 digits.');
+    try {
+      const data = await api('POST', '/lock/pin', current ? { pin, current } : { pin });
+      putLock(data.lock);
+      notify();
+      return data;
+    } catch (error) {
+      if (error.network) throw new Error('Setting a PIN needs a connection. Try again when you are back online.');
+      putLock(error.data?.lock);
+      notify();
+      throw error;
+    }
+  },
+
+  /** Take an answer back. One not sent yet simply leaves this device's queue. */
+  async retractAnswer(askId) {
+    const op = pending.find((other) => other.path === `/asks/${askId}/answer`);
+    if (op && !inFlight.includes(op)) {
+      await outboxRemove([op.seq]);
+      pending = pending.filter((other) => other !== op);
+      rebuild();
+      notify();
+      return;
+    }
+    const ask = state.asks.find((other) => other.id === askId);
+    const { data } = await change('POST', `/asks/${askId}/retract`, null, { local: { ask_id: askId, label: `Taking back the answer to “${ask?.question ?? 'a question'}”` } });
+    if (data) {
+      putAsk(data.ask);
+      notify();
+    }
+  },
+
   async addCategory(name) {
     const { category } = await api('POST', '/categories', { name });
     await load();
@@ -894,6 +1148,8 @@ export function withContext(input, urgency) {
   const out = { ...input };
   if (!out.category && state.filter !== 'all') out.category = categoryById(state.filter)?.name;
   if (!out.urgency && urgency) out.urgency = urgency;
+  // Added while looking at the agents' tasks: it is one of theirs.
+  if (!out.owner && state.who === 'agents') out.owner = 'agent';
   return out;
 }
 
